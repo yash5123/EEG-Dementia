@@ -1,0 +1,12 @@
+{
+  "datasets": ["ds004504", "ds006036"],
+  "bandpass_hz": [0.5, 45.0],
+  "filter_order": 4,
+  "epoch_seconds": 4.0,
+  "filter_edge_guard_seconds": 2.0,
+  "peak_to_peak_threshold_uv": 200.0,
+  "threshold_sensitivity_uv": [150.0, 200.0, 300.0],
+  "flat_peak_to_peak_uv": 0.5,
+  "bands_hz": {"delta": [0.5, 4.0], "theta": [4.0, 8.0], "alpha": [8.0, 13.0], "beta": [13.0, 30.0], "low_gamma": [30.0, 45.0]},
+  "seed": 42
+}
