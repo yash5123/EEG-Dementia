@@ -310,6 +310,7 @@ def fit_fold(
     im_weight=0.2,
     lr=5e-4,
     horizon_epochs=MAX_EPOCHS,
+    teacher_epochs=8,
 ):
     """Train one inner fold or one outer seed checkpoint."""
     if validation is not None and target is not None and set(target.subject).intersection(validation.subject):
@@ -317,6 +318,16 @@ def fit_fold(
     assert (labels[source.index] >= 0).all()
     if target is not None:
         assert (labels[target.index] == -1).all()
+
+    if mode == "paired_distill":
+        if target is None or set(target.subject) != set(source.subject):
+            raise ValueError("Paired distillation requires a target for each training participant")
+        teacher, _ = fit_fold(torch, cache, source, None, None, labels, teacher_epochs,
+                              device, seed + 50000, mode="source_only", balanced=balanced, lr=lr)
+        rest_probs, _ = predict_models(torch, [teacher], cache, source, device)
+        soft = np.zeros((len(labels), len(CLASSES)), dtype=np.float32)
+        soft[target.index] = rest_probs.set_index("subject").loc[target.subject, CLASSES.tolist()].to_numpy()
+        del teacher
 
     torch.manual_seed(seed)
     source_rng = np.random.default_rng(seed)
@@ -346,6 +357,7 @@ def fit_fold(
         )
         batches = (len(src) + BATCH - 1) // BATCH
         totals = torch.zeros(4, device=device)
+        distill_total = torch.zeros((), device=device)
 
         for step, start in enumerate(range(0, len(src), BATCH)):
             a = src[start:start + BATCH]
@@ -354,7 +366,7 @@ def fit_fold(
             strength = float(2.0 / (1.0 + np.exp(-10.0 * progress)) - 1.0)
             ce = torch.nn.functional.cross_entropy
 
-            if mode == "source_only":
+            if mode in ("source_only", "paired_distill"):
                 xs = augment_eeg(torch, torch.from_numpy(cache[a]).to(device))
                 zs = model.encode(xs)
                 logits_s = model.diagnosis(zs)
@@ -366,6 +378,15 @@ def fit_fold(
                 c_loss = torch.zeros((), device=device)
                 i_loss = torch.zeros((), device=device)
                 total_loss = s_loss
+                if mode == "paired_distill":
+                    b = tgt[start:start + BATCH]
+                    xt = augment_eeg(torch, torch.from_numpy(cache[b]).to(device))
+                    distill = torch.nn.functional.kl_div(
+                        model(xt).log_softmax(dim=1), torch.from_numpy(soft[b]).to(device),
+                        reduction="batchmean",
+                    )
+                    total_loss = total_loss + distill
+                    distill_total += distill.detach() * n
             else:
                 b = tgt[start:start + BATCH]
                 x_all = augment_eeg(torch, torch.from_numpy(cache[np.concatenate([a, b])]).to(device))
@@ -435,6 +456,8 @@ def fit_fold(
                 im_loss=il,
                 lambda_last=strength,
             ))
+            if mode == "paired_distill":
+                history[-1]["distillation_kl"] = (distill_total / len(src)).item()
     return model, history
 
 
@@ -495,6 +518,8 @@ def run_experiment(args):
     n_seeds = 1 if args.smoke else args.seeds
     mode_tag = "smoke" if args.smoke else "full"
     exp_name = f"spectral_{args.mode}"
+    if args.matched_validation:
+        exp_name += "_matchedval"
     if not args.balance_classes:
         exp_name += "_unbalanced"
     if args.extra_rest:
@@ -524,6 +549,8 @@ def run_experiment(args):
                 for inner in inner_folds[:1] if args.smoke else inner_folds:
                     val = dev[dev.test_fold.eq(inner)]
                     train = dev[dev.test_fold.ne(inner)]
+                    if args.matched_validation:
+                        val = matched[matched.test_fold.eq(inner)]
                     tgt = (
                         None
                         if args.mode == "source_only"
@@ -534,6 +561,7 @@ def run_experiment(args):
                         torch, cache, train, tgt, val, labels, epochs, device,
                         SEED + outer * 10 + int(inner),
                         mode=args.mode,
+                        teacher_epochs=1 if args.smoke else 8,
                         balanced=args.balance_classes,
                         use_coral=not args.no_coral,
                         use_im=not args.no_im,
@@ -561,6 +589,7 @@ def run_experiment(args):
                         torch, cache, dev, dev_tgt, None, labels, chosen, device,
                         SEED + outer * 100 + s_idx,
                         mode=args.mode,
+                        teacher_epochs=1 if args.smoke else 8,
                         balanced=args.balance_classes,
                         use_coral=not args.no_coral,
                         use_im=not args.no_im,
@@ -633,6 +662,7 @@ def run_experiment(args):
     record = dict(
         mode=mode_tag,
         alignment_mode=args.mode,
+        epoch_selection_condition="eyes_closed_matched" if args.matched_validation else "eyes_closed",
         extra_rest_cohort=args.extra_rest,
         source_participants=int(all_data[all_data.dataset.eq(REST)].subject.nunique()),
         extra_rest_subjects=sorted(extra.subject.unique().tolist()) if len(extra) else [],
@@ -669,6 +699,11 @@ def run_experiment(args):
             for p in [*FILES, Path("scripts/train_source_cnn.py"), Path("scripts/train_dann.py"), Path("scripts/check_window_stability.py"), Path("scripts/train_spectral_cdan.py")]
         },
     )
+    if args.mode == "paired_distill":
+        record.update(teacher_epochs=1 if args.smoke else 8, teacher_seed_offset=50000,
+                      teacher_target="mean training-participant resting probabilities",
+                      distillation_weight=1.0, distillation_temperature=1.0,
+                      use_coral=False, use_infomax=False, domain_weight=0, coral_weight=0, im_weight=0)
     (out / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     print(pd.DataFrame(metrics).to_string(index=False))
     if len(stab_df):
@@ -678,12 +713,16 @@ def run_experiment(args):
         )
 
 
-def parse_args():
+    return out
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke", action="store_true")
     modes.add_argument("--train", action="store_true")
-    parser.add_argument("--mode", choices=["source_only", "dann", "cdan"], default="cdan")
+    parser.add_argument("--mode", choices=["source_only", "dann", "cdan", "paired_distill"], default="cdan")
+    parser.add_argument("--matched-validation", action="store_true")
     parser.add_argument(
         "--extra-rest",
         action="store_true",
@@ -699,7 +738,10 @@ def parse_args():
     parser.add_argument("--no-coral", action="store_true")
     parser.add_argument("--no-im", action="store_true")
     parser.add_argument("--no-balance-classes", dest="balance_classes", action="store_false")
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.extra_rest and args.mode == "paired_distill":
+        parser.error("Paired distillation requires paired participants")
+    return args
 
 
 if __name__ == "__main__":
