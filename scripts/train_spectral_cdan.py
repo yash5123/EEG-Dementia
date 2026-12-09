@@ -15,8 +15,8 @@ from check_window_stability import omissions
 from train_dann import adaptation_rows, epoch_indices
 from train_source_cnn import (
     BATCH, CLASSES, FILES, OUTPUTS, PER_PERSON, PHOTO, REST, ROOT, SEED,
-    build_cache, checksum, class_weights, inputs, matched_rest, recalls,
-    verify_raw,
+    TABLES, build_cache, checksum, class_weights, inputs, matched_rest,
+    prepare_signal, read_signal, recalls, verify_raw,
 )
 
 FS = 500
@@ -34,6 +34,63 @@ BAND_EDGES_HZ = (
     (20.0, 30.0),
     (30.0, 45.0),
 )
+
+
+def extra_resting_rows(base_data):
+    """Extract audited 2 s non-overlapping resting windows for resting-only ds004504 subjects."""
+    recs = pd.read_csv(TABLES / "recordings.csv").query("source == 'raw' and dataset == @REST")
+    overlaps = pd.read_csv(TABLES / "overlaps.csv").set_index("subject")
+    flags = pd.read_csv(TABLES / "suspect_intervals.csv").query("source == 'raw' and dataset == @REST")
+    missing_sids = sorted(set(recs["subject"]) - set(base_data["subject"]))
+
+    extra = []
+    for sid in missing_sids:
+        rec = recs[recs["subject"] == sid].iloc[0]
+        _, raw, _ = read_signal(rec)
+        ov = overlaps.loc[sid].copy()
+        if ov.classification == "candidate_only":
+            for pfx in ("photo", "closed"):
+                ov[pfx + "_end_seconds"] = ov[pfx + "_start_seconds"]
+        sus = flags[flags["subject"] == sid]
+        _, _, _, sig = prepare_signal(raw, ov, sus, False)
+        n_win = sig.shape[1] // N_TIME
+        wins = sig[:, : n_win * N_TIME].reshape(N_CH, n_win, N_TIME)
+        finite = np.isfinite(wins).all(axis=(0, 2))
+        ptp = np.ptp(wins[:, finite, :], axis=2)
+        keep_idx = np.flatnonzero(finite)[(ptp.max(axis=0) <= 200.0) & (ptp.min(axis=0) >= 0.5)]
+        for wi in keep_idx:
+            s0 = int(wi * N_TIME)
+            extra.append(
+                dict(
+                    subject=sid,
+                    diagnosis=rec["diagnosis"],
+                    dataset=REST,
+                    start_sample=s0,
+                    end_sample=s0 + N_TIME,
+                    nominal_hz=0,
+                    test_fold=0,
+                )
+            )
+    if not extra:
+        return base_data.iloc[0:0].copy()
+    return pd.DataFrame(extra)
+
+
+def sample_per_person(groups, rng, per_person):
+    indices = np.concatenate([rng.choice(ids, per_person, replace=len(ids) < per_person) for ids in groups])
+    rng.shuffle(indices)
+    return indices
+
+
+def sample_target_matched(target_groups, target_len, rng, per_person):
+    """Draw balanced per-person target windows and cycle cleanly to match source length."""
+    chunks = []
+    drawn = 0
+    while drawn < target_len:
+        part = sample_per_person(target_groups, rng, per_person)
+        chunks.append(part)
+        drawn += len(part)
+    return np.concatenate(chunks)[:target_len]
 
 
 def make_spectral_extractor(torch):
@@ -281,8 +338,12 @@ def fit_fold(
 
     for epoch in range(epochs):
         model.train()
-        src = epoch_indices(source_groups, source_rng)
-        tgt = epoch_indices(target_groups, target_rng) if target_groups is not None else None
+        src = sample_per_person(source_groups, source_rng, PER_PERSON)
+        tgt = (
+            sample_target_matched(target_groups, len(src), target_rng, PER_PERSON)
+            if target_groups is not None
+            else None
+        )
         batches = (len(src) + BATCH - 1) // BATCH
         totals = torch.zeros(4, device=device)
 
@@ -393,22 +454,36 @@ def run_experiment(args):
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable in the active Python environment")
 
-    data = inputs()
-    matched = matched_rest(data)
-    photo = data.loc[data.dataset.eq(PHOTO)].copy()
+    base_data = inputs()
+    matched = matched_rest(base_data)
+    photo = base_data.loc[base_data.dataset.eq(PHOTO)].copy()
     pd.testing.assert_series_equal(matched.groupby("subject").size(), photo.groupby("subject").size())
 
-    # Assert strict disjointness on all 20 inner splits up front.
-    for outer in sorted(data.test_fold.unique()):
-        dev = data[data.test_fold.ne(outer) & data.dataset.eq(REST)]
-        for inner in sorted(dev.test_fold.unique()):
-            adapt = adaptation_rows(photo, dev[dev.test_fold.ne(inner)])
-            if adapt.test_fold.isin([inner, outer]).any():
+    if args.extra_rest:
+        extra = extra_resting_rows(base_data)
+        assert set(extra.subject).isdisjoint(base_data.subject)
+        assert (extra.test_fold == 0).all()
+        all_data = pd.concat([base_data, extra], ignore_index=True)
+    else:
+        extra = base_data.iloc[0:0].copy()
+        all_data = base_data
+
+    # Assert strict disjointness on all 20 inner splits (outer test & inner val stay strictly 73-cohort).
+    for outer in sorted(base_data.test_fold.unique()):
+        dev = all_data[all_data.test_fold.ne(outer) & all_data.dataset.eq(REST)]
+        test = all_data[all_data.test_fold.eq(outer)]
+        assert set(dev.subject).isdisjoint(test.subject)
+        for inner in sorted(base_data[base_data.test_fold.ne(outer)].test_fold.unique()):
+            val = dev[dev.test_fold.eq(inner)]
+            train = dev[dev.test_fold.ne(inner)]
+            adapt = adaptation_rows(photo, train[train.subject.isin(base_data.subject)])
+            if adapt.test_fold.isin([inner, outer]).any() or set(train.subject).intersection(val.subject):
                 raise ValueError("Participant split violation")
 
     print(
-        f"Validated {data.subject.nunique()} participants, 20 inner splits, "
-        f"{len(data)} windows and {len(matched)} matched resting windows.",
+        f"Validated {all_data.subject.nunique()} total participants ({base_data.subject.nunique()} paired + "
+        f"{extra.subject.nunique() if len(extra) else 0} extra rest), 20 inner splits, "
+        f"{len(all_data)} total windows and {len(matched)} matched resting windows.",
         flush=True,
     )
     if not (args.smoke or args.train):
@@ -422,32 +497,38 @@ def run_experiment(args):
     exp_name = f"spectral_{args.mode}"
     if not args.balance_classes:
         exp_name += "_unbalanced"
+    if args.extra_rest:
+        exp_name += "_extra87"
     out = OUTPUTS / exp_name / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + mode_tag)
     out.mkdir(parents=True)
     print(out, flush=True)
 
-    raw_hashes = verify_raw(data)
-    labels = pd.Categorical(data.diagnosis, categories=CLASSES).codes.astype("int64")
-    labels[data.dataset.eq(PHOTO).to_numpy()] = -1
+    raw_hashes = verify_raw(all_data)
+    labels = pd.Categorical(all_data.diagnosis, categories=CLASSES).codes.astype("int64")
+    labels[all_data.dataset.eq(PHOTO).to_numpy()] = -1
 
     predictions, histories, fold_info = [], [], []
     omission_rows, stability_rows = [], []
 
     with tempfile.TemporaryDirectory(dir=out) as tmp:
-        cache, channels = build_cache(data, Path(tmp) / "windows.bin")
+        cache, channels = build_cache(all_data, Path(tmp) / "windows.bin")
         try:
             for outer in folds:
                 fold_start = time.perf_counter()
-                dev = data[data.test_fold.ne(outer) & data.dataset.eq(REST)]
-                test = data[data.test_fold.eq(outer)]
+                dev = all_data[all_data.test_fold.ne(outer) & all_data.dataset.eq(REST)]
+                test = all_data[all_data.test_fold.eq(outer)]
                 assert set(dev.subject).isdisjoint(test.subject)
 
                 scores = []
-                inner_folds = sorted(dev.test_fold.unique())
+                inner_folds = sorted(base_data[base_data.test_fold.ne(outer)].test_fold.unique())
                 for inner in inner_folds[:1] if args.smoke else inner_folds:
                     val = dev[dev.test_fold.eq(inner)]
                     train = dev[dev.test_fold.ne(inner)]
-                    tgt = None if args.mode == "source_only" else adaptation_rows(photo, train)
+                    tgt = (
+                        None
+                        if args.mode == "source_only"
+                        else adaptation_rows(photo, train[train.subject.isin(base_data.subject)])
+                    )
                     assert set(train.subject).isdisjoint(val.subject)
                     _, hist = fit_fold(
                         torch, cache, train, tgt, val, labels, epochs, device,
@@ -468,7 +549,11 @@ def run_experiment(args):
                 smoothed = smooth_scores(scores)
                 chosen = int(smoothed.argmax()) + 1
 
-                dev_tgt = None if args.mode == "source_only" else adaptation_rows(photo, dev)
+                dev_tgt = (
+                    None
+                    if args.mode == "source_only"
+                    else adaptation_rows(photo, dev[dev.subject.isin(base_data.subject)])
+                )
                 seed_models = []
                 state_bundle = {}
                 for s_idx in range(n_seeds):
@@ -548,6 +633,9 @@ def run_experiment(args):
     record = dict(
         mode=mode_tag,
         alignment_mode=args.mode,
+        extra_rest_cohort=args.extra_rest,
+        source_participants=int(all_data[all_data.dataset.eq(REST)].subject.nunique()),
+        extra_rest_subjects=sorted(extra.subject.unique().tolist()) if len(extra) else [],
         folds=fold_info,
         seed=SEED,
         refit_seeds=n_seeds,
@@ -596,6 +684,11 @@ def parse_args():
     modes.add_argument("--smoke", action="store_true")
     modes.add_argument("--train", action="store_true")
     parser.add_argument("--mode", choices=["source_only", "dann", "cdan"], default="cdan")
+    parser.add_argument(
+        "--extra-rest",
+        action="store_true",
+        help="Include the 14 audited resting-only ds004504 subjects in source training.",
+    )
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--max-epochs", type=int, default=MAX_EPOCHS)
     parser.add_argument("--seeds", type=int, default=3)

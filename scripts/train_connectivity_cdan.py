@@ -12,15 +12,15 @@ import pandas as pd
 
 from check_window_stability import omissions
 from train_bandpower_baseline import (
-    CLASSES, FILES, OUTPUTS, PHOTO, REST, ROOT, TABLES, checksum, inputs, verify_raw,
+    CLASSES, FILES, OUTPUTS, PHOTO, REST, ROOT, checksum, inputs, verify_raw,
 )
 from train_dann import adaptation_rows
 from train_source_cnn import (
     BATCH, SEED, build_cache, class_weights, matched_rest, recalls,
 )
 from train_spectral_cdan import (
-    FS, N_CH, N_TIME, close_memmap, coral_loss, entropy_vec, predict_models,
-    smooth_scores,
+    FS, N_CH, N_TIME, close_memmap, coral_loss, entropy_vec, extra_resting_rows,
+    predict_models, sample_per_person, sample_target_matched, smooth_scores,
 )
 
 MAX_EPOCHS = 35
@@ -36,48 +36,6 @@ CLEAN_BAND_EDGES_HZ = (
     (22.0, 30.0),
     (30.0, 45.0),
 )
-
-
-def extra_resting_rows(base_data):
-    """Extract audited 2 s non-overlapping resting windows for resting-only ds004504 subjects."""
-    from eeg_signal import prepare_signal, read_signal
-
-    recs = pd.read_csv(TABLES / "recordings.csv").query("source == 'raw' and dataset == @REST")
-    overlaps = pd.read_csv(TABLES / "overlaps.csv").set_index("subject")
-    flags = pd.read_csv(TABLES / "suspect_intervals.csv").query("source == 'raw' and dataset == @REST")
-    missing_sids = sorted(set(recs["subject"]) - set(base_data["subject"]))
-
-    extra = []
-    for sid in missing_sids:
-        rec = recs[recs["subject"] == sid].iloc[0]
-        _, raw, _ = read_signal(rec)
-        ov = overlaps.loc[sid].copy()
-        if ov.classification == "candidate_only":
-            for pfx in ("photo", "closed"):
-                ov[pfx + "_end_seconds"] = ov[pfx + "_start_seconds"]
-        sus = flags[flags["subject"] == sid]
-        _, _, _, sig = prepare_signal(raw, ov, sus, False)
-        n_win = sig.shape[1] // N_TIME
-        wins = sig[:, : n_win * N_TIME].reshape(N_CH, n_win, N_TIME)
-        finite = np.isfinite(wins).all(axis=(0, 2))
-        ptp = np.ptp(wins[:, finite, :], axis=2)
-        keep_idx = np.flatnonzero(finite)[(ptp.max(axis=0) <= 200.0) & (ptp.min(axis=0) >= 0.5)]
-        for wi in keep_idx:
-            s0 = int(wi * N_TIME)
-            extra.append(
-                dict(
-                    subject=sid,
-                    diagnosis=rec["diagnosis"],
-                    dataset=REST,
-                    start_sample=s0,
-                    end_sample=s0 + N_TIME,
-                    nominal_hz=0,
-                    test_fold=0,
-                )
-            )
-    if not extra:
-        return base_data.iloc[0:0].copy()
-    return pd.DataFrame(extra)
 
 
 def harmonic_notch_mask(torch, half_width_hz=0.6):
@@ -254,23 +212,6 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64):
             return self.diagnosis(self.encode(x))
 
     return ConnectivityCDANModel()
-
-
-def sample_per_person(groups, rng, per_person):
-    indices = np.concatenate([rng.choice(ids, per_person, replace=len(ids) < per_person) for ids in groups])
-    rng.shuffle(indices)
-    return indices
-
-
-def sample_target_matched(target_groups, target_len, rng, per_person):
-    """Draw balanced per-person target windows and cycle cleanly to match source length."""
-    chunks = []
-    drawn = 0
-    while drawn < target_len:
-        part = sample_per_person(target_groups, rng, per_person)
-        chunks.append(part)
-        drawn += len(part)
-    return np.concatenate(chunks)[:target_len]
 
 
 def augment_domain_eeg(
