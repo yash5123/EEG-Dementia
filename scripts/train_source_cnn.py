@@ -112,7 +112,7 @@ def fit(torch, cache, train, validation, labels, epochs, device, seed):
     return model, history
 
 
-def run(data, matched, smoke, device_name):
+def run(data, matched, smoke, device_name, *, fit_fn=fit, experiment="source_cnn", extra_config=None):
     import torch
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -121,11 +121,12 @@ def run(data, matched, smoke, device_name):
     epochs = 1 if smoke else 20
     folds = [1] if smoke else list(range(1, 6))
     mode = "smoke" if smoke else "full"
-    out = OUTPUTS/"source_cnn"/(datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+"_"+mode)
+    out = OUTPUTS/experiment/(datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+"_"+mode)
     out.mkdir(parents=True)
     print(out, flush=True)
     raw_hashes = verify_raw(data)
     labels = pd.Categorical(data.diagnosis, categories=CLASSES).codes.astype("int64")
+    labels[data.dataset.eq(PHOTO).to_numpy()] = -1
     predictions, histories, fold_info = [], [], []
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         cache, channels = build_cache(data, Path(tmp)/"windows.bin")
@@ -141,11 +142,11 @@ def run(data, matched, smoke, device_name):
                     val = dev[dev.test_fold.eq(inner)]
                     train = dev[dev.test_fold.ne(inner)]
                     assert set(train.subject).isdisjoint(val.subject)
-                    _, hist = fit(torch, cache, train, val, labels, epochs, device, SEED+outer*10+int(inner))
+                    _, hist = fit_fn(torch, cache, train, val, labels, epochs, device, SEED+outer*10+int(inner))
                     histories.extend(dict(outer=outer, inner=int(inner), **r) for r in hist)
                     scores.append([r["balanced_accuracy"] for r in hist])
                 chosen = int(np.mean(scores, axis=0).argmax())+1
-                model, _ = fit(torch, cache, dev, None, labels, chosen, device, SEED+outer*10)
+                model, _ = fit_fn(torch, cache, dev, None, labels, chosen, device, SEED+outer*10)
                 torch.save(model.state_dict(), out/f"fold_{outer}.pt")
                 conditions = {"eyes_closed":test[test.dataset.eq(REST)], "photic":test[test.dataset.eq(PHOTO)],
                               "eyes_closed_matched":matched[matched.test_fold.eq(outer)]}
@@ -174,6 +175,8 @@ def run(data, matched, smoke, device_name):
                   device=torch.cuda.get_device_name(device) if device.type=="cuda" else str(device),
                   raw_sha256=raw_hashes, file_sha256={str(p):checksum(ROOT/p) for p in
                   [*FILES,Path("scripts/train_source_cnn.py")]})
+    if extra_config:
+        record.update(extra_config)
     (out/"run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     print(pd.DataFrame(metrics).to_string(index=False))
 
