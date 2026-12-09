@@ -470,7 +470,7 @@ def close_memmap(cache):
         mmap_obj.close()
 
 
-def run_experiment(args):
+def run_experiment(args, *, packed_photo=None):
     import torch
 
     device = torch.device(args.device)
@@ -490,6 +490,13 @@ def run_experiment(args):
     else:
         extra = base_data.iloc[0:0].copy()
         all_data = base_data
+
+    if packed_photo is not None:
+        if args.extra_rest or args.mode != "paired_distill" or not args.matched_validation:
+            raise ValueError("Packed comparison requires paired distillation with canonical matched validation")
+        # Preserve the original resting indices used by matched_rest and the cache.
+        all_data = pd.concat([base_data, packed_photo], ignore_index=True)
+        photo = all_data.iloc[len(base_data):]
 
     # Assert strict disjointness on all 20 inner splits (outer test & inner val stay strictly 73-cohort).
     for outer in sorted(base_data.test_fold.unique()):
@@ -520,6 +527,8 @@ def run_experiment(args):
     exp_name = f"spectral_{args.mode}"
     if args.matched_validation:
         exp_name += "_matchedval"
+    if packed_photo is not None:
+        exp_name += "_packed"
     if not args.balance_classes:
         exp_name += "_unbalanced"
     if args.extra_rest:
@@ -605,7 +614,7 @@ def run_experiment(args):
 
                 conditions = {
                     "eyes_closed": test[test.dataset.eq(REST)],
-                    "photic": test[test.dataset.eq(PHOTO)],
+                    "photic": photo[photo.test_fold.eq(outer)],
                     "eyes_closed_matched": matched[matched.test_fold.eq(outer)],
                 }
                 for condition, rows in conditions.items():
@@ -704,6 +713,12 @@ def run_experiment(args):
                       teacher_target="mean training-participant resting probabilities",
                       distillation_weight=1.0, distillation_temperature=1.0,
                       use_coral=False, use_infomax=False, domain_weight=0, coral_weight=0, im_weight=0)
+    if packed_photo is not None:
+        record.update(photic_adaptation_layout="packed", photic_evaluation_layout="packed",
+                      packed_windows=len(photo), matched_rest_layout="canonical")
+        for path in ["results/photic_coverage/packed_candidates.csv", "scripts/run_packed_distillation.py",
+                     "scripts/evaluate_frozen_photic.py", "results/photic_coverage/frozen_evaluation/participant_predictions.csv"]:
+            record["file_sha256"][path] = checksum(ROOT / path)
     (out / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     print(pd.DataFrame(metrics).to_string(index=False))
     if len(stab_df):
