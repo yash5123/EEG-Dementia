@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
 
 from train_spectral_cdan import (
     CLASSES, PHOTO, ROOT, build_cache, close_memmap, inputs, make_dual_model,
@@ -37,6 +36,8 @@ def manifests():
 
 
 def evaluate(mode, directory, data, cache, channels, device):
+    import torch
+
     record = json.loads((directory / "run.json").read_text())
     if (record["channels"] != channels or record["classes"] != CLASSES.tolist()
             or record["alignment_mode"] != mode or record["refit_seeds"] != 3):
