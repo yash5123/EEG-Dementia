@@ -43,7 +43,7 @@ def adaptation_rows(photo_ids, source):
     return rows
 
 
-def fitter(photo_ids):
+def fitter(photo_ids, lambda_zero=False, balanced=False):
     def fit(torch, cache, source, validation, labels, epochs, device, seed):
         target = adaptation_rows(photo_ids, source)
         if validation is not None and set(target.subject).intersection(validation.subject):
@@ -54,6 +54,8 @@ def fitter(photo_ids):
         target_rng = np.random.default_rng(seed + 10000)
         model = domain_model(torch).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.01)
+        from train_source_cnn import class_weights
+        weights = class_weights(torch, source, device, balanced)
         source_groups = [g.index.to_numpy() for _, g in source.groupby("subject")]
         target_groups = [g.index.to_numpy() for _, g in target.groupby("subject")]
         history = []
@@ -70,13 +72,13 @@ def fitter(photo_ids):
                 z = model.encoder(x)
                 disease = model.diagnosis(z[:n])
                 progress = (epoch*batches+step)/(MAX_EPOCHS*batches-1)
-                strength = 2/(1+np.exp(-10*progress))-1
+                strength = 0.0 if lambda_zero else 2/(1+np.exp(-10*progress))-1
                 # Identity in the forward pass, gradient -strength in the encoder.
                 reversed_z = z.detach() - strength*(z-z.detach())
                 domain = model.domain(reversed_z)
                 domain_ids = torch.arange(2,device=device).repeat_interleave(n)
                 ce = torch.nn.functional.cross_entropy
-                source_loss = ce(disease, torch.from_numpy(labels[a]).to(device))
+                source_loss = ce(disease, torch.from_numpy(labels[a]).to(device), weight=weights)
                 domain_loss = ce(domain, domain_ids)
                 optimizer.zero_grad(set_to_none=True)
                 (source_loss+domain_loss).backward()
@@ -97,6 +99,8 @@ def main():
     modes.add_argument("--smoke",action="store_true")
     modes.add_argument("--train",action="store_true")
     parser.add_argument("--device",choices=["cuda","cpu"],default="cuda")
+    parser.add_argument("--lambda-zero",action="store_true",help="Fix encoder domain gradient to zero throughout training.")
+    parser.add_argument("--balance-classes",action="store_true",help="Use inverse participant-class weights for source diagnosis loss.")
     args = parser.parse_args()
     data = inputs()
     matched = matched_rest(data)
@@ -111,12 +115,14 @@ def main():
     print(f"Validated 20 inner splits and {len(matched)} matched resting windows.",flush=True)
     if args.train or args.smoke:
         config = dict(method="DANN", domain_head="48-32-2 ReLU", batch_per_domain=BATCH,
-                      lambda_schedule="2/(1+exp(-10*p))-1; fixed 20-epoch step horizon",
+                      class_balanced_loss=args.balance_classes, lambda_schedule="constant zero" if args.lambda_zero else "2/(1+exp(-10*p))-1; fixed 20-epoch step horizon",
                       domain_loss_weight=1, target_sampler_seed_offset=10000,
                       target_labels="withheld for fitting and selection", batchnorm="mixed source and target",
                       selection="mean inner source validation participant balanced accuracy; earliest maximum",
                       dann_script_sha256=checksum(Path(__file__)))
-        run(data,matched,args.smoke,args.device,fit_fn=fitter(photo),experiment="dann",extra_config=config)
+        experiment = "dann" + ("_lambda0" if args.lambda_zero else "") + ("_balanced" if args.balance_classes else "")
+        run(data,matched,args.smoke,args.device,fit_fn=fitter(photo,args.lambda_zero,args.balance_classes),
+            experiment=experiment,extra_config=config)
 
 
 if __name__=="__main__":

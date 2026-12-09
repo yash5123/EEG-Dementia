@@ -88,11 +88,20 @@ def recalls(frame):
     return correct.groupby(frame.diagnosis).mean().loc[CLASSES]
 
 
-def fit(torch, cache, train, validation, labels, epochs, device, seed):
+def class_weights(torch, source, device, enabled):
+    if not enabled:
+        return None
+    counts = source.drop_duplicates("subject").diagnosis.value_counts().loc[CLASSES]
+    weights = counts.sum() / (len(CLASSES) * counts.to_numpy())
+    return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
+def fit(torch, cache, train, validation, labels, epochs, device, seed, *, balanced=False):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = make_model(torch).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.01)
+    weights = class_weights(torch, train, device, balanced)
     groups = [g.index.to_numpy() for _, g in train.groupby("subject")]
     history = []
     for epoch in range(1, epochs+1):
@@ -103,7 +112,7 @@ def fit(torch, cache, train, validation, labels, epochs, device, seed):
             batch = ids[start:start+BATCH]
             optimizer.zero_grad(set_to_none=True)
             logits = model(torch.from_numpy(cache[batch]).to(device))
-            loss = torch.nn.functional.cross_entropy(logits, torch.from_numpy(labels[batch]).to(device))
+            loss = torch.nn.functional.cross_entropy(logits, torch.from_numpy(labels[batch]).to(device), weight=weights)
             loss.backward()
             optimizer.step()
         if validation is not None:
@@ -187,6 +196,7 @@ if __name__ == "__main__":
     mode.add_argument("--smoke", action="store_true", help="One inner split and one refit on outer fold 1, one epoch each.")
     mode.add_argument("--train", action="store_true", help="Five outer folds with four-way inner epoch selection.")
     parser.add_argument("--device", choices=["cuda","cpu"], default="cuda")
+    parser.add_argument("--balance-classes", action="store_true", help="Weight disease loss by inverse development participant class count.")
     args = parser.parse_args()
     data = inputs()
     matched = matched_rest(data)
@@ -194,4 +204,7 @@ if __name__ == "__main__":
     pd.testing.assert_series_equal(matched.groupby("subject").size(), counts)
     print(f"Validated {data.subject.nunique()} participants, {len(data)} windows and {len(matched)} matched resting windows.")
     if args.smoke or args.train:
-        run(data, matched, args.smoke, args.device)
+        from functools import partial
+        run(data, matched, args.smoke, args.device, fit_fn=partial(fit, balanced=args.balance_classes),
+            experiment="source_cnn_balanced" if args.balance_classes else "source_cnn",
+            extra_config={"class_balanced_loss":args.balance_classes})
