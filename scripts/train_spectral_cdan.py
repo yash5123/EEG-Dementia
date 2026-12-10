@@ -329,6 +329,7 @@ def fit_fold(
     horizon_epochs=MAX_EPOCHS,
     teacher_epochs=8,
     two_head=False,
+    participant_loss=False,
 ):
     """Train one inner fold or one outer seed checkpoint."""
     if validation is not None and target is not None and set(target.subject).intersection(validation.subject):
@@ -363,6 +364,13 @@ def fit_fold(
 
     source_groups = [g.index.to_numpy() for _, g in source.groupby("subject")]
     target_groups = [g.index.to_numpy() for _, g in target.groupby("subject")] if target is not None else None
+    if participant_loss:
+        rate_groups = target.groupby(["subject", "nominal_hz"])
+        # A window contributes 1 / (number of rates * windows at its rate).
+        row_weights = 1 / (rate_groups.subject.transform("size") *
+                           target.groupby("subject").nominal_hz.transform("nunique"))
+        bag_weights = [row_weights.loc[ids].to_numpy(dtype=np.float32) for ids in target_groups]
+        np.testing.assert_allclose([w.sum() for w in bag_weights], 1, atol=1e-6)
     history = []
 
     for epoch in range(epochs):
@@ -370,10 +378,14 @@ def fit_fold(
         src = sample_per_person(source_groups, source_rng, PER_PERSON)
         tgt = (
             sample_target_matched(target_groups, len(src), target_rng, PER_PERSON)
-            if target_groups is not None
+            if target_groups is not None and not participant_loss
             else None
         )
         batches = (len(src) + BATCH - 1) // BATCH
+        if participant_loss:
+            # Eight complete bags per participant per epoch, with the source step schedule.
+            order = target_rng.permutation(np.repeat(np.arange(len(target_groups)), 8))
+            bag_batches = np.array_split(order, batches)
         totals = torch.zeros(4, device=device)
         distill_total = torch.zeros((), device=device)
 
@@ -402,7 +414,20 @@ def fit_fold(
                 c_loss = torch.zeros((), device=device)
                 i_loss = torch.zeros((), device=device)
                 total_loss = s_loss
-                if mode == "paired_distill":
+                if participant_loss:
+                    group_ids = bag_batches[step]
+                    bags = [target_groups[i] for i in group_ids]
+                    ids = np.concatenate(bags)
+                    xt = augment_eeg(torch, torch.from_numpy(cache[ids]).to(device))
+                    probs = model(xt).softmax(dim=1)
+                    weights_t = torch.from_numpy(np.concatenate([bag_weights[i] for i in group_ids])).to(device)
+                    weighted = probs * weights_t[:, None]
+                    pooled = torch.stack([part.sum(0) for part in weighted.split([len(bag) for bag in bags])])
+                    teachers = torch.from_numpy(soft[[bag[0] for bag in bags]]).to(device)
+                    distill = torch.nn.functional.kl_div(pooled.clamp_min(1e-10).log(), teachers, reduction="batchmean")
+                    total_loss = total_loss + distill
+                    distill_total += distill.detach() * n
+                elif mode == "paired_distill":
                     b = tgt[start:start + BATCH]
                     xt = augment_eeg(torch, torch.from_numpy(cache[b]).to(device))
                     distill = torch.nn.functional.kl_div(
@@ -494,7 +519,7 @@ def close_memmap(cache):
         mmap_obj.close()
 
 
-def run_experiment(args, *, packed_photo=None, two_head=False):
+def run_experiment(args, *, packed_photo=None, two_head=False, participant_loss=False):
     import torch
 
     device = torch.device(args.device)
@@ -555,6 +580,8 @@ def run_experiment(args, *, packed_photo=None, two_head=False):
         exp_name += "_packed"
     if two_head:
         exp_name += "_two_head"
+    if participant_loss:
+        exp_name += "_participant_loss"
     if not args.balance_classes:
         exp_name += "_unbalanced"
     if args.extra_rest:
@@ -598,6 +625,7 @@ def run_experiment(args, *, packed_photo=None, two_head=False):
                         mode=args.mode,
                         teacher_epochs=1 if args.smoke else 8,
                         two_head=two_head,
+                        participant_loss=participant_loss,
                         balanced=args.balance_classes,
                         use_coral=not args.no_coral,
                         use_im=not args.no_im,
@@ -627,6 +655,7 @@ def run_experiment(args, *, packed_photo=None, two_head=False):
                         mode=args.mode,
                         teacher_epochs=1 if args.smoke else 8,
                         two_head=two_head,
+                        participant_loss=participant_loss,
                         balanced=args.balance_classes,
                         use_coral=not args.no_coral,
                         use_im=not args.no_im,
@@ -649,6 +678,10 @@ def run_experiment(args, *, packed_photo=None, two_head=False):
                     pred, win_probs = predict_models(torch, seed_models, cache, rows, device)
                     predictions.append(pred.assign(condition=condition))
                     if condition == "photic":
+                        if participant_loss:
+                            from evaluate_equal_rate_photic import aggregate_windows
+                            pooled = aggregate_windows(win_probs.assign(nominal_hz=rows.nominal_hz), equal_rate=True)
+                            predictions.append(pooled.assign(condition="photic_equal_rate"))
                         for sid, g in rows.groupby("subject"):
                             prob = win_probs.loc[win_probs.subject == sid, CLASSES.tolist()].to_numpy(dtype=float)
                             original = CLASSES[prob.mean(axis=0).argmax()]
@@ -743,6 +776,9 @@ def run_experiment(args, *, packed_photo=None, two_head=False):
                       use_coral=False, use_infomax=False, domain_weight=0, coral_weight=0, im_weight=0)
     if packed_photo is not None:
         record["student_head"] = "dementia and FTD conditional on dementia" if two_head else "flat"
+        if participant_loss:
+            record.update(distillation_unit="participant, equal rate means", target_bags_per_person_per_epoch=8,
+                          primary_condition="photic_equal_rate", omission_analysis_condition="photic")
         record.update(photic_adaptation_layout="packed", photic_evaluation_layout="packed",
                       packed_windows=len(photo), matched_rest_layout="canonical")
         for path in ["results/photic_coverage/packed_candidates.csv", "scripts/run_packed_distillation.py",

@@ -15,7 +15,9 @@ def main():
     action.add_argument("--smoke", action="store_true")
     action.add_argument("--train", action="store_true")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
-    parser.add_argument("--two-head", action="store_true", help="Compare a hierarchical student with the archived flat packed student")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--two-head", action="store_true", help="Compare a hierarchical student with the archived flat packed student")
+    variant.add_argument("--participant-loss", action="store_true", help="Distill equal-rate participant means")
     args = parser.parse_args()
     packed = manifests().query("layout=='packed'").drop(columns="layout")
     match_key = [*KEY, "start_sample", "end_sample"]
@@ -23,7 +25,7 @@ def main():
     current = matched_rest(inputs())
     pd.testing.assert_frame_equal(current[match_key].reset_index(drop=True), expected[match_key])
     reference = RUNS["paired_distill"]
-    if args.two_head:
+    if args.two_head or args.participant_loss:
         reference = "spectral_paired_distill_matchedval_packed/20261209T112943347875Z_full"
         frozen_path = ROOT / "results" / reference / "participant_predictions.csv"
         frozen = pd.read_csv(frozen_path).query("condition=='photic'")
@@ -33,6 +35,13 @@ def main():
         multiple = packed.groupby("subject").subject.transform("size").gt(1)
         pd.testing.assert_frame_equal(packed.loc[multiple, coords].sort_values(coords).reset_index(drop=True),
                                       saved_windows[coords].sort_values(coords).reset_index(drop=True))
+        if args.participant_loss:
+            reference = "photic_equal_rate"
+            ref_dir = ROOT / "results" / reference
+            frozen = pd.read_csv(ref_dir / "participant_predictions.csv").query("aggregation=='equal_rate'")
+            archived = pd.read_csv(ref_dir / "window_predictions.csv")
+            pd.testing.assert_frame_equal(packed[coords].sort_values(coords).reset_index(drop=True),
+                                          archived[coords].sort_values(coords).reset_index(drop=True))
     else:
         frozen_path = ROOT / "results/photic_coverage/frozen_evaluation/participant_predictions.csv"
         frozen = pd.read_csv(frozen_path).query("model=='paired_distill' and layout=='packed'")
@@ -42,10 +51,13 @@ def main():
         frozen = frozen[frozen.index.get_level_values("test_fold") == 1]
     options = parse_args(["--mode", "paired_distill", "--matched-validation", "--device", args.device,
                           "--smoke" if args.smoke else "--train"])
-    out = run_experiment(options, packed_photo=packed, two_head=args.two_head)
-    predictions = pd.read_csv(out / "participant_predictions.csv").query("condition=='photic'").set_index(KEY).sort_index()
+    out = run_experiment(options, packed_photo=packed, two_head=args.two_head, participant_loss=args.participant_loss)
+    primary = "photic_equal_rate" if args.participant_loss else "photic"
+    predictions = pd.read_csv(out / "participant_predictions.csv").query("condition==@primary").set_index(KEY).sort_index()
     pd.testing.assert_series_equal(predictions.windows, frozen.windows)
     before, after = ("flat", "two_head") if args.two_head else ("canonical_training", "packed_training")
+    if args.participant_loss:
+        before, after = "window_loss", "participant_loss"
     changes = pd.DataFrame({before: frozen.prediction, after: predictions.prediction})
     truth = changes.index.get_level_values("diagnosis")
     delta = changes[after].eq(truth).astype(int) - changes[before].eq(truth).astype(int)
@@ -62,7 +74,15 @@ def main():
                   corrected=int(delta.eq(1).sum()), newly_incorrect=int(delta.eq(-1).sum()),
                   bootstrap_replicates=20000, bootstrap_seed=42,
                   paired_stratified_ci95=np.quantile(np.mean(draws, axis=0), [.025, .975]).tolist())
-    if args.two_head:
+    if args.participant_loss:
+        prior = ROOT / "results/spectral_paired_distill_matchedval_packed/20261209T112943347875Z_full"
+        resting = pd.read_csv(prior / "participant_predictions.csv").query("condition=='eyes_closed'").set_index(KEY)
+        rest_correct = resting.loc[changes.index, "prediction"].eq(truth)
+        lost_in_transfer = rest_correct & changes[before].ne(truth)
+        report.update(primary_condition=primary,
+                      reference_rest_correct_photic_wrong=int(lost_in_transfer.sum()),
+                      recovered_from_that_group=int((lost_in_transfer & changes[after].eq(truth)).sum()))
+    if args.two_head or args.participant_loss:
         for name in (before, after):
             actual_patient = truth != "HC"
             predicted_patient = changes[name].ne("HC")
