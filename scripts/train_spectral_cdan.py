@@ -330,6 +330,7 @@ def fit_fold(
     teacher_epochs=8,
     two_head=False,
     participant_loss=False,
+    equal_rate_validation=False,
 ):
     """Train one inner fold or one outer seed checkpoint."""
     if validation is not None and target is not None and set(target.subject).intersection(validation.subject):
@@ -493,7 +494,10 @@ def fit_fold(
 
         scheduler.step()
         if validation is not None:
-            val_pred, _ = predict_models(torch, [model], cache, validation, device)
+            val_pred, val_windows = predict_models(torch, [model], cache, validation, device)
+            if equal_rate_validation:
+                from evaluate_equal_rate_photic import aggregate_windows
+                val_pred = aggregate_windows(val_windows.assign(nominal_hz=validation.nominal_hz), equal_rate=True)
             score = recalls(val_pred).mean()
             sl, dl, cl, il = (totals / len(src)).tolist()
             history.append(dict(
