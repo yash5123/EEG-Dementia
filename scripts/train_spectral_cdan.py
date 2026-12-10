@@ -131,7 +131,7 @@ def make_spectral_extractor(torch):
     return SpectralFeatures()
 
 
-def make_dual_model(torch, mode="cdan", bottleneck_dim=64):
+def make_dual_model(torch, mode="cdan", bottleneck_dim=64, *, two_head=False):
     """Build GroupNorm multi-scale temporal + spectral fusion encoder with diagnosis and domain heads."""
     nn = torch.nn
     F = nn.functional
@@ -186,6 +186,23 @@ def make_dual_model(torch, mode="cdan", bottleneck_dim=64):
             h = F.gelu(self.per_ch(feat))
             return self.mix(h)
 
+    class HierarchicalDiagnosis(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dropout = nn.Dropout(0.30)
+            self.dementia = nn.Linear(bottleneck_dim, 1)
+            self.ftd_given_dementia = nn.Linear(bottleneck_dim, 1)
+
+        def binary_logits(self, features):
+            z = self.dropout(features)
+            return self.dementia(z).flatten(), self.ftd_given_dementia(z).flatten()
+
+        def forward(self, features):
+            dementia, ftd = self.binary_logits(features)
+            patient = F.logsigmoid(dementia)
+            return torch.stack((patient + F.logsigmoid(-ftd), patient + F.logsigmoid(ftd),
+                                F.logsigmoid(-dementia)), dim=1)
+
     class DualCDANModel(nn.Module):
         def __init__(self):
             super().__init__()
@@ -196,7 +213,7 @@ def make_dual_model(torch, mode="cdan", bottleneck_dim=64):
                 nn.LayerNorm(bottleneck_dim),
                 nn.GELU(),
             )
-            self.diagnosis = nn.Sequential(
+            self.diagnosis = HierarchicalDiagnosis() if two_head else nn.Sequential(
                 nn.Dropout(0.30),
                 nn.Linear(bottleneck_dim, len(CLASSES)),
             )
@@ -311,6 +328,7 @@ def fit_fold(
     lr=5e-4,
     horizon_epochs=MAX_EPOCHS,
     teacher_epochs=8,
+    two_head=False,
 ):
     """Train one inner fold or one outer seed checkpoint."""
     if validation is not None and target is not None and set(target.subject).intersection(validation.subject):
@@ -332,7 +350,7 @@ def fit_fold(
     torch.manual_seed(seed)
     source_rng = np.random.default_rng(seed)
     target_rng = np.random.default_rng(seed + 10000)
-    model = make_dual_model(torch, mode=mode).to(device)
+    model = make_dual_model(torch, mode=mode, two_head=two_head).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1
@@ -369,11 +387,17 @@ def fit_fold(
             if mode in ("source_only", "paired_distill"):
                 xs = augment_eeg(torch, torch.from_numpy(cache[a]).to(device))
                 zs = model.encode(xs)
-                logits_s = model.diagnosis(zs)
-                s_loss = ce(
-                    logits_s, torch.from_numpy(labels[a]).to(device),
-                    weight=weights, label_smoothing=0.05,
-                )
+                truth = torch.from_numpy(labels[a]).to(device)
+                if two_head:
+                    dementia, ftd = model.diagnosis.binary_logits(zs)
+                    patient = truth != 2
+                    bce = torch.nn.functional.binary_cross_entropy_with_logits
+                    screen_loss = bce(dementia, 0.95 * patient.float() + 0.025, reduction="none")
+                    subtype_loss = bce(ftd, 0.95 * truth.eq(1).float() + 0.025, reduction="none")
+                    per_row = screen_loss + patient * subtype_loss
+                    s_loss = (weights[truth] * per_row).sum() / weights[truth].sum() if weights is not None else per_row.mean()
+                else:
+                    s_loss = ce(model.diagnosis(zs), truth, weight=weights, label_smoothing=0.05)
                 d_loss = torch.zeros((), device=device)
                 c_loss = torch.zeros((), device=device)
                 i_loss = torch.zeros((), device=device)
@@ -470,7 +494,7 @@ def close_memmap(cache):
         mmap_obj.close()
 
 
-def run_experiment(args, *, packed_photo=None):
+def run_experiment(args, *, packed_photo=None, two_head=False):
     import torch
 
     device = torch.device(args.device)
@@ -529,6 +553,8 @@ def run_experiment(args, *, packed_photo=None):
         exp_name += "_matchedval"
     if packed_photo is not None:
         exp_name += "_packed"
+    if two_head:
+        exp_name += "_two_head"
     if not args.balance_classes:
         exp_name += "_unbalanced"
     if args.extra_rest:
@@ -571,6 +597,7 @@ def run_experiment(args, *, packed_photo=None):
                         SEED + outer * 10 + int(inner),
                         mode=args.mode,
                         teacher_epochs=1 if args.smoke else 8,
+                        two_head=two_head,
                         balanced=args.balance_classes,
                         use_coral=not args.no_coral,
                         use_im=not args.no_im,
@@ -599,6 +626,7 @@ def run_experiment(args, *, packed_photo=None):
                         SEED + outer * 100 + s_idx,
                         mode=args.mode,
                         teacher_epochs=1 if args.smoke else 8,
+                        two_head=two_head,
                         balanced=args.balance_classes,
                         use_coral=not args.no_coral,
                         use_im=not args.no_im,
@@ -714,6 +742,7 @@ def run_experiment(args, *, packed_photo=None):
                       distillation_weight=1.0, distillation_temperature=1.0,
                       use_coral=False, use_infomax=False, domain_weight=0, coral_weight=0, im_weight=0)
     if packed_photo is not None:
+        record["student_head"] = "dementia and FTD conditional on dementia" if two_head else "flat"
         record.update(photic_adaptation_layout="packed", photic_evaluation_layout="packed",
                       packed_windows=len(photo), matched_rest_layout="canonical")
         for path in ["results/photic_coverage/packed_candidates.csv", "scripts/run_packed_distillation.py",
