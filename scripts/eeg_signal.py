@@ -26,7 +26,7 @@ def read_signal(rec):
     return path, x, names
 
 
-def prepare_signal(x, overlap, suspect, photic):
+def prepare_signal(x, overlap, suspect, photic, *, guard=GUARD):
     n = x.shape[1]
     shared = np.zeros(n, bool)
     prefix = "photo" if photic else "closed"
@@ -47,7 +47,7 @@ def prepare_signal(x, overlap, suspect, photic):
     bad = np.logical_or.reduce(list(masks.values()))
     filtered = np.full_like(x, np.nan, dtype=np.float32)
     for a, b in runs(~(bad | shared)):
-        if b - a > 2 * GUARD:
+        if b - a > 2 * guard:
             seg = sosfiltfilt(SOS, x[:, a:b], axis=1)
-            filtered[:, a+GUARD:b-GUARD] = seg[:, GUARD:-GUARD]
+            filtered[:, a+guard:b-guard] = seg[:, guard:-guard]
     return shared, masks, bad, filtered

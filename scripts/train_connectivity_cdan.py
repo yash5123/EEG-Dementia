@@ -93,7 +93,7 @@ def make_clean_spectral_extractor(torch):
     return CleanSpectralFeatures()
 
 
-def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64):
+def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_dropout=0.30):
     """Build harmonic-notched temporal + clean spectral + 19x19 connectivity encoder with CDAN head."""
     nn = torch.nn
     F = nn.functional
@@ -160,7 +160,7 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64):
             self.register_buffer("iu1", iu1)
             n_pairs = len(iu0)  # 171
             self.net = nn.Sequential(
-                nn.Dropout(0.30),
+                nn.Dropout(conn_dropout),
                 nn.Linear(n_pairs, out_dim),
                 nn.LayerNorm(out_dim),
                 nn.GELU(),

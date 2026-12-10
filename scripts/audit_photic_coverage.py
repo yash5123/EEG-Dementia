@@ -1,11 +1,13 @@
 """Reproduce canonical open-eye windows and audit recoverable non-overlapping time."""
 from local_cohort import cohort_rules
+import argparse
+from pathlib import Path
 import re
 import numpy as np
 import pandas as pd
 from scipy.ndimage import maximum_filter1d, minimum_filter1d
 
-from eeg_signal import FS, ROOT, prepare_signal, read_signal
+from eeg_signal import FS, GUARD, ROOT, prepare_signal, read_signal
 
 def condition_intervals(path, n, *, start_sample=0):
     events = pd.read_csv(path.with_name(path.name.replace("_eeg.set", "_events.tsv")), sep="\t", keep_default_na=False)
@@ -61,6 +63,11 @@ def covered_samples(valid, width):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--guard", type=int, default=GUARD, help="Edge guard samples for segmented bandpass filtering.")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "photic_coverage")
+    parser.add_argument("--prefix", default="", help="Optional filename prefix for non-default guard audits.")
+    args = parser.parse_args()
     tables = ROOT / "baseline_inputs"
     recs = pd.read_csv(tables / "recordings.csv").query("source=='raw' and dataset=='ds006036'")
     overlap = pd.read_csv(tables / "overlaps.csv").set_index("subject")
@@ -73,7 +80,7 @@ def main():
         ov = overlap.loc[rec.subject].copy()
         if ov.classification == "candidate_only":
             ov.photo_end_seconds = ov.photo_start_seconds
-        shared, _, bad, y = prepare_signal(x, ov, flags[flags.subject.eq(rec.subject)], True)
+        shared, _, bad, y = prepare_signal(x, ov, flags[flags.subject.eq(rec.subject)], True, guard=args.guard)
         events, intervals, _ = condition_intervals(path, x.shape[1])
         clinical = np.zeros(x.shape[1], bool)
         marks = events.loc[events.label.str.contains("movement|swallow|cough|speech"), "index"]
@@ -115,15 +122,15 @@ def main():
                                **stages, grid_placement_lost_seconds=(remaining-len(grid)*width)/FS,
                                passing_starts=len(starts), grid=len(grid), packed=len(packed)))
     cols = ["subject", "start_sample", "end_sample", "nominal_hz"]
-    if sorted(canonical) != sorted(expected[cols].itertuples(index=False, name=None)):
+    if args.guard == GUARD and sorted(canonical) != sorted(expected[cols].itertuples(index=False, name=None)):
         raise ValueError("Reconstructed canonical windows differ from the frozen manifest")
-    out = ROOT / "outputs" / "photic_coverage"
+    out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     detail = pd.DataFrame(blocks)
-    detail.to_csv(out / "verified_intervals.csv", index=False)
-    pd.DataFrame(candidates, columns=cols).to_csv(out / "packed_candidates.csv", index=False)
+    detail.to_csv(out / f"{args.prefix}verified_intervals.csv", index=False)
+    pd.DataFrame(candidates, columns=cols).to_csv(out / f"{args.prefix}packed_candidates.csv", index=False)
     summary = detail.groupby("subject")[["grid", "packed"]].sum().reindex(recs.subject, fill_value=0)
-    summary.to_csv(out / "participant_coverage.csv")
+    summary.to_csv(out / f"{args.prefix}participant_coverage.csv")
     print(summary.agg(["sum", lambda s: s.gt(0).sum()]).rename(index={"<lambda>": "participants"}))
     print(detail.groupby(["eye_state", "eligible"]).seconds.sum())
     print(detail.filter(like="_lost_starts").sum())

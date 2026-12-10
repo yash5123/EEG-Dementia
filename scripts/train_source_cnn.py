@@ -10,6 +10,7 @@ import time
 import numpy as np
 import pandas as pd
 
+from eeg_signal import GUARD
 from train_bandpower_baseline import (
     CLASSES, FILES, OUTPUTS, PHOTO, REST, ROOT, TABLES, checksum, inputs,
     prepare_signal, read_signal, verify_raw,
@@ -30,7 +31,7 @@ def matched_rest(data):
     return data.loc[selected].copy()
 
 
-def build_cache(data, path):
+def build_cache(data, path, *, guard=GUARD, photo_guard=None):
     records = pd.read_csv(TABLES/"recordings.csv").query("source=='raw'").set_index(["subject", "dataset"])
     overlaps = pd.read_csv(TABLES/"overlaps.csv").set_index("subject")
     flags = pd.read_csv(TABLES/"suspect_intervals.csv").query("source=='raw'")
@@ -46,7 +47,8 @@ def build_cache(data, path):
             for prefix in ["closed", "photo"]:
                 overlap[prefix+"_end_seconds"] = overlap[prefix+"_start_seconds"]
         suspect = flags[(flags.subject == sid) & (flags.dataset == ds)]
-        _, _, _, signal = prepare_signal(raw, overlap, suspect, ds == PHOTO)
+        active_guard = photo_guard if (ds == PHOTO and photo_guard is not None) else guard
+        _, _, _, signal = prepare_signal(raw, overlap, suspect, ds == PHOTO, guard=active_guard)
         for row in group.itertuples():
             y = signal[:, row.start_sample:row.end_sample]
             if y.shape != (19, 1000) or not np.isfinite(y).all():
