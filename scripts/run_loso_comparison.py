@@ -54,19 +54,9 @@ ALL_NEURAL_ARMS = (
 )
 ALL_ARMS = ("bandpower", *ALL_NEURAL_ARMS)
 BANDS_5 = [(0.5, 4), (4, 8), (8, 13), (13, 30), (30, 45)]
-ARCHIVED_5FOLD_REFS = {
-    "5fold_emg_robust_photic": (
-        "spectral_paired_distill_matchedval_packed_emg_robust",
-        "condition == 'photic_equal_rate'",
-    ),
-    "5fold_emg_robust_ec": (
-        "spectral_paired_distill_matchedval_packed_emg_robust",
-        "condition == 'eyes_closed'",
-    ),
-    "5fold_conn_cdan_extra87_ec": (
-        "connectivity_cdan_extra87",
-        "condition == 'eyes_closed'",
-    ),
+PINNED_5FOLD_REFS = {
+    "emg_robust": Path("results/spectral_paired_distill_matchedval_packed_emg_robust/20261210T110201376464Z_full/participant_predictions.csv"),
+    "conn_cdan_extra87": Path("results/connectivity_cdan_extra87/20261209T085226964359Z_full/participant_predictions.csv"),
 }
 
 
@@ -1061,24 +1051,25 @@ def main():
         if len(l_sub) and len(r_sub):
             comparisons[label] = paired_bootstrap_by_subject(l_sub, r_sub)
 
-    results_root = ROOT / "results"
-    if (results_root / "spectral_paired_distill_matchedval_packed_emg_robust").exists():
-        emg_5f_dir = sorted((results_root / "spectral_paired_distill_matchedval_packed_emg_robust").glob("*_full"))[-1]
-        ref_emg_5f = pd.read_csv(emg_5f_dir / "participant_predictions.csv")
-        l_ph = eq_df[eq_df["arm"] == "spectral_emg_robust"]
-        if len(l_ph):
-            r_ph = ref_emg_5f[ref_emg_5f["condition"] == "photic_equal_rate"]
-            r_ph = r_ph[r_ph["subject"].isin(l_ph["subject"])]
-            comparisons["loso_emg_robust_vs_5fold_emg_robust_photic"] = paired_bootstrap_by_subject(l_ph, r_ph)
+    emg_ref_path = ROOT / PINNED_5FOLD_REFS["emg_robust"]
+    if not emg_ref_path.exists():
+        raise FileNotFoundError(f"Pinned 5-fold EMG reference missing: {emg_ref_path}")
+    l_ph = eq_df[eq_df["arm"] == "spectral_emg_robust"]
+    if len(l_ph):
+        ref_emg_5f = pd.read_csv(emg_ref_path)
+        r_ph = ref_emg_5f[ref_emg_5f["condition"] == "photic_equal_rate"]
+        r_ph = r_ph[r_ph["subject"].isin(l_ph["subject"])]
+        comparisons["loso_emg_robust_vs_5fold_emg_robust_photic"] = paired_bootstrap_by_subject(l_ph, r_ph)
 
-    if (results_root / "connectivity_cdan_extra87").exists():
-        conn_5f_dir = sorted((results_root / "connectivity_cdan_extra87").glob("*_full"))[-1]
-        ref_conn_5f = pd.read_csv(conn_5f_dir / "participant_predictions.csv")
-        l_ec = ec_df[ec_df["arm"] == "connectivity_cdan_extra87"]
-        if len(l_ec):
-            r_ec = ref_conn_5f[ref_conn_5f["condition"] == "eyes_closed"]
-            r_ec = r_ec[r_ec["subject"].isin(l_ec["subject"])]
-            comparisons["loso_conn_extra87_vs_5fold_conn_extra87_ec"] = paired_bootstrap_by_subject(l_ec, r_ec)
+    conn_ref_path = ROOT / PINNED_5FOLD_REFS["conn_cdan_extra87"]
+    if not conn_ref_path.exists():
+        raise FileNotFoundError(f"Pinned 5-fold connectivity reference missing: {conn_ref_path}")
+    l_ec = ec_df[ec_df["arm"] == "connectivity_cdan_extra87"]
+    if len(l_ec):
+        ref_conn_5f = pd.read_csv(conn_ref_path)
+        r_ec = ref_conn_5f[ref_conn_5f["condition"] == "eyes_closed"]
+        r_ec = r_ec[r_ec["subject"].isin(l_ec["subject"])]
+        comparisons["loso_conn_extra87_vs_5fold_conn_extra87_ec"] = paired_bootstrap_by_subject(l_ec, r_ec)
 
     (out / "comparisons.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
 
@@ -1092,6 +1083,7 @@ def main():
         analysis_type="LOSO sensitivity analysis (differs from canonical 5-fold CV in partition, 5 vs 3 seeds, and fixed SWA schedule without inner validation loops)",
         evaluation_protocol="73-fold Leave-One-Subject-Out (LOSO) with fixed CosineAnnealingLR + SWA (strictly participant-disjoint)",
         ensemble_rule="Fixed equal weights (0 cross-participant fitted stacking weights)",
+        pinned_five_fold_references={k: v.as_posix() for k, v in PINNED_5FOLD_REFS.items()},
         arms=requested_arms + ensemble_arms,
         folds_completed=len(loso_folds),
         refit_seeds=1 if args.smoke else args.seeds,
@@ -1110,9 +1102,10 @@ def main():
         device=torch.cuda.get_device_name(device_arg) if device_arg.type == "cuda" else str(device_arg),
         raw_sha256=raw_hashes,
         file_sha256={
-            str(p): checksum(ROOT / p)
+            p.as_posix(): checksum(ROOT / p)
             for p in [*FILES, Path("scripts/train_spectral_cdan.py"), Path("scripts/train_connectivity_cdan.py"),
-                      Path("scripts/run_emg_robust_distillation.py"), Path("scripts/run_loso_comparison.py")]
+                      Path("scripts/run_emg_robust_distillation.py"), Path("scripts/run_loso_comparison.py"),
+                      *PINNED_5FOLD_REFS.values()]
         },
     )
     (out / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
