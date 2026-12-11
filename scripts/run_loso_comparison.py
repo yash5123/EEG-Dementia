@@ -37,6 +37,15 @@ from train_spectral_cdan import (
 CLASS_LIST = CLASSES.tolist()
 LOSO_KEY = ["subject", "diagnosis", "test_fold"]
 SUBJECT_KEY = ["subject", "diagnosis"]
+OMISSION_COLS = [
+    "arm", "subject", "fold", "diagnosis", "start_sample", "end_sample",
+    "nominal_hz", "prediction_flat", "after_omission_flat", "changed_flat",
+    "prediction_equal_rate", "after_omission_equal_rate", "changed_equal_rate",
+]
+STABILITY_COLS = [
+    "arm", "subject", "diagnosis", "windows", "rates",
+    "eligible", "omissions", "flips_flat", "flips_equal_rate",
+]
 ALL_NEURAL_ARMS = (
     "spectral_paired_distill",
     "spectral_emg_robust",
@@ -74,12 +83,41 @@ def exact_roc_auc(y_true_bool: np.ndarray, y_score: np.ndarray) -> float:
     return float(auc)
 
 
+def assert_identical_keys(left_df, right_df, keys, context):
+    """Require non-empty, unique, identical participant keys across two frames."""
+    if not len(left_df) or not len(right_df):
+        raise ValueError(f"{context}: empty dataframe passed for key alignment")
+    l_idx = left_df.set_index(keys).index
+    r_idx = right_df.set_index(keys).index
+    if not l_idx.is_unique or not r_idx.is_unique:
+        raise ValueError(f"{context}: duplicate keys detected on {keys}")
+    if set(l_idx) != set(r_idx):
+        diff = sorted(set(l_idx) ^ set(r_idx))
+        raise ValueError(f"{context}: participant key mismatch on {keys}: {diff[:5]}")
+
+
+def equal_rate_omissions(probs: np.ndarray, nominal_hz: np.ndarray):
+    """Leave-one-window-out predictions under equal-rate averaging (drops a rate if its last window is removed)."""
+    if len(probs) <= 1:
+        return []
+    out = []
+    for i in range(len(probs)):
+        keep = np.arange(len(probs)) != i
+        rem_p = probs[keep]
+        rem_hz = nominal_hz[keep]
+        rate_means = [rem_p[rem_hz == hz].mean(axis=0) for hz in np.unique(rem_hz)]
+        out.append(CLASSES[np.mean(rate_means, axis=0).argmax()])
+    return out
+
+
 def paired_bootstrap_by_subject(left_df, right_df, *, seed=42, replicates=20000):
     """Diagnosis-stratified paired balanced-accuracy difference and 95% CI matched on subject/diagnosis."""
+    assert_identical_keys(left_df, right_df, SUBJECT_KEY, "paired_bootstrap_by_subject")
     merged = left_df.set_index(SUBJECT_KEY)[["prediction"]].join(
-        right_df.set_index(SUBJECT_KEY)[["prediction"]], lsuffix="_left", rsuffix="_right"
+        right_df.set_index(SUBJECT_KEY)[["prediction"]],
+        lsuffix="_left", rsuffix="_right", how="inner", validate="one_to_one",
     )
-    if len(merged) != len(left_df) or len(merged) != len(right_df):
+    if len(merged) != len(left_df) or len(merged) != len(right_df) or merged.isna().any().any():
         raise ValueError("Mismatched participant set in paired bootstrap comparison")
     truth = merged.index.get_level_values("diagnosis")
     delta = merged["prediction_left"].eq(truth).astype(int) - merged["prediction_right"].eq(truth).astype(int)
@@ -280,48 +318,31 @@ def run_bandpower_loso(cache, all_rest, photo, matched, loso_folds):
     return pd.concat(preds, ignore_index=True)
 
 
-def fit_loso_logistic_stack(arms_ec_dfs, names, loso_folds, label, *, C=0.2):
-    """Fit class-balanced multinomial L2 logistic stack strictly per LOSO fold without scikit-learn."""
+def build_fixed_weight_ensemble(arms_ec_dfs, names, label, *, space="prob"):
+    """Combine base eyes_closed predictions with fixed equal weights (zero cross-participant fit)."""
     base = arms_ec_dfs[names[0]].sort_values(LOSO_KEY).reset_index(drop=True)
-    x_list = [np.log(arms_ec_dfs[n].sort_values(LOSO_KEY)[CLASS_LIST].to_numpy(dtype=float).clip(1e-6)) for n in names]
-    X_all = np.hstack(x_list)
-    y_codes = pd.Categorical(base["diagnosis"], categories=CLASSES).codes
-    folds = base["test_fold"].to_numpy()
-    l2_reg = 1.0 / (2.0 * C)
-
-    rows = []
-    for k in loso_folds:
-        tr = folds != k
-        te = folds == k
-        X_tr = X_all[tr]
-        y_tr = y_codes[tr]
-        counts = np.bincount(y_tr, minlength=len(CLASSES)).astype(float)
-        # balanced weights summing to N
-        w = len(y_tr) / (len(CLASSES) * np.maximum(counts[y_tr], 1.0))
-        design = np.column_stack((X_tr, np.ones(len(X_tr))))
-        truth = np.eye(len(CLASSES), dtype=float)[y_tr]
-
-        def objective(flat):
-            coef = flat.reshape(design.shape[1], len(CLASSES))
-            logits = design @ coef
-            loss = w @ (logsumexp(logits, axis=1) - (logits * truth).sum(axis=1))
-            grad = design.T @ ((softmax(logits, axis=1) - truth) * w[:, None])
-            grad[:-1] += 2.0 * l2_reg * coef[:-1]
-            return loss + l2_reg * np.sum(coef[:-1] ** 2), grad.ravel()
-
-        opt = minimize(objective, np.zeros(design.shape[1] * len(CLASSES)), jac=True, method="L-BFGS-B", options={"maxiter": 1000})
-        if not opt.success:
-            raise RuntimeError(opt.message)
-        coef = opt.x.reshape(design.shape[1], len(CLASSES))
-        probs = softmax(X_all[te] @ coef[:-1] + coef[-1], axis=1)
-        out_df = base.loc[te, LOSO_KEY].copy().reset_index(drop=True)
-        out_df[CLASS_LIST] = probs
-        out_df["prediction"] = CLASSES[probs.argmax(axis=1)]
-        out_df["windows"] = base.loc[te, "windows"].to_numpy()
-        out_df["arm"] = label
-        out_df["condition"] = "eyes_closed"
-        rows.append(out_df)
-    return pd.concat(rows, ignore_index=True)
+    if not base.set_index(LOSO_KEY).index.is_unique:
+        raise ValueError(f"build_fixed_weight_ensemble({label}): duplicate keys in {names[0]}")
+    probs_list = []
+    for n in names:
+        other = arms_ec_dfs[n].sort_values(LOSO_KEY).reset_index(drop=True)
+        assert_identical_keys(base, other, LOSO_KEY, f"build_fixed_weight_ensemble({label}:{n})")
+        pd.testing.assert_frame_equal(base[LOSO_KEY], other[LOSO_KEY])
+        probs_list.append(other[CLASS_LIST].to_numpy(dtype=float))
+    if space == "prob":
+        ens = np.mean(probs_list, axis=0)
+    elif space == "logodds":
+        log_avg = np.mean([np.log(p.clip(1e-6)) for p in probs_list], axis=0)
+        ens = softmax(log_avg, axis=1)
+    else:
+        raise ValueError(f"Unknown ensemble space: {space}")
+    out_df = base[LOSO_KEY].copy()
+    out_df[CLASS_LIST] = ens
+    out_df["prediction"] = CLASSES[ens.argmax(axis=1)]
+    out_df["windows"] = base["windows"].to_numpy()
+    out_df["arm"] = label
+    out_df["condition"] = "eyes_closed"
+    return out_df
 
 
 def predict_models_cached(torch, models, cache_t, rows, device):
@@ -643,6 +664,7 @@ def run_single_fold_arm(
     pred_rows = []
     win_save = None
     omission_rows = []
+    stability_rows = []
     conditions = {
         "eyes_closed": te_rest,
         "eyes_closed_matched": matched[matched["test_fold"].eq(outer_fold)],
@@ -661,19 +683,41 @@ def run_single_fold_arm(
             pred_rows.append(pooled.assign(arm=arm_name, condition="photic_equal_rate"))
             for sid, g in rows.groupby("subject"):
                 prob = win_probs.loc[win_probs["subject"] == sid, CLASS_LIST].to_numpy(dtype=float)
-                original = CLASSES[prob.mean(axis=0).argmax()]
-                altered = omissions(prob)
-                for row, new in zip(g.itertuples(), altered):
+                hz_arr = g["nominal_hz"].to_numpy()
+                orig_flat = CLASSES[prob.mean(axis=0).argmax()]
+                rate_means = [prob[hz_arr == r].mean(axis=0) for r in np.unique(hz_arr)]
+                orig_eq = CLASSES[np.mean(rate_means, axis=0).argmax()]
+                altered_flat = omissions(prob)
+                altered_eq = equal_rate_omissions(prob, hz_arr)
+                flips_flat = 0
+                flips_eq = 0
+                for row, nf, ne in zip(g.itertuples(), altered_flat, altered_eq):
+                    flips_flat += int(nf != orig_flat)
+                    flips_eq += int(ne != orig_eq)
                     omission_rows.append(dict(
                         arm=arm_name, subject=sid, fold=outer_fold, diagnosis=row.diagnosis,
                         start_sample=row.start_sample, end_sample=row.end_sample,
-                        nominal_hz=row.nominal_hz, prediction=original,
-                        after_omission=new, changed=new != original,
+                        nominal_hz=row.nominal_hz,
+                        prediction_flat=orig_flat, after_omission_flat=nf, changed_flat=nf != orig_flat,
+                        prediction_equal_rate=orig_eq, after_omission_equal_rate=ne, changed_equal_rate=ne != orig_eq,
                     ))
+                stability_rows.append(dict(
+                    arm=arm_name,
+                    subject=sid,
+                    diagnosis=g["diagnosis"].iloc[0],
+                    windows=len(g),
+                    rates=int(np.unique(hz_arr).size),
+                    eligible=len(g) > 1,
+                    omissions=len(altered_flat),
+                    flips_flat=flips_flat if len(g) > 1 else np.nan,
+                    flips_equal_rate=flips_eq if len(g) > 1 else np.nan,
+                ))
 
     elapsed = time.perf_counter() - fstart
     fold_meta = dict(arm=arm_name, outer=outer_fold, subject=next(iter(held_sids)), epochs=ep, swa_start=swa_start, seeds=n_seeds, elapsed_seconds=elapsed)
-    return pd.concat(pred_rows, ignore_index=True), win_save, pd.DataFrame(omission_rows), fold_meta
+    om_df = pd.DataFrame(omission_rows, columns=OMISSION_COLS)
+    stab_df = pd.DataFrame(stability_rows, columns=STABILITY_COLS)
+    return pd.concat(pred_rows, ignore_index=True), win_save, om_df, stab_df, fold_meta
 
 
 def run_worker_mode(args, all_data, paired_rest, photo, matched, subjects_73, channels):
@@ -707,7 +751,7 @@ def run_worker_mode(args, all_data, paired_rest, photo, matched, subjects_73, ch
             done_flag = worker_out / "_shards" / f"{tag}.json"
             if done_flag.exists():
                 continue
-            pred_df, win_df, om_df, meta = run_single_fold_arm(
+            pred_df, win_df, om_df, stab_df, meta = run_single_fold_arm(
                 torch, arm_name, k, cache_t, labels_t, ch_prior,
                 all_rest, paired_rest, photo, matched, args, device, worker_out,
             )
@@ -716,15 +760,22 @@ def run_worker_mode(args, all_data, paired_rest, photo, matched, subjects_73, ch
             pred_df.to_csv(shard_dir / f"{tag}_preds.csv", index=False)
             win_df.to_csv(shard_dir / f"{tag}_wins.csv", index=False)
             om_df.to_csv(shard_dir / f"{tag}_omissions.csv", index=False)
+            stab_df.to_csv(shard_dir / f"{tag}_stability.csv", index=False)
             done_flag.write_text(json.dumps(meta), encoding="utf-8")
             print(f"[{arm_name}] LOSO fold {k:02d}/73 ({meta['subject']}) done in {meta['elapsed_seconds']:.1f}s", flush=True)
 
 
-def smoke_folds_balanced(subjects_73, paired_rest):
-    """Select 3 balanced LOSO folds (1 AD, 1 FTD, 1 HC) for zero-NaN smoke testing."""
+def smoke_folds_balanced(subjects_73, paired_rest, photo):
+    """Select 3 balanced LOSO folds (1 AD, 1 FTD, 1 single-window HC) for zero-NaN empty-omission coverage."""
     diag_by_sub = paired_rest.drop_duplicates("subject").set_index("subject")["diagnosis"].to_dict()
+    win_counts = photo.groupby("subject").size().to_dict()
     picked = []
     for cls in CLASS_LIST:
+        if cls == "HC":
+            one_win = [idx + 1 for idx, sid in enumerate(subjects_73) if diag_by_sub[sid] == cls and win_counts.get(sid, 0) == 1]
+            if one_win:
+                picked.append(one_win[0])
+                continue
         cls_folds = [idx + 1 for idx, sid in enumerate(subjects_73) if diag_by_sub[sid] == cls][:1]
         picked.extend(cls_folds)
     return sorted(picked)
@@ -776,7 +827,7 @@ def main():
         run_worker_mode(args, all_data, paired_rest, photo, matched, subjects_73, channels)
         return
 
-    loso_folds = smoke_folds_balanced(subjects_73, paired_rest) if args.smoke else list(range(1, len(subjects_73) + 1))
+    loso_folds = smoke_folds_balanced(subjects_73, paired_rest, photo) if args.smoke else list(range(1, len(subjects_73) + 1))
     n_workers = args.workers if args.workers is not None else (1 if (args.smoke or args.device == "cpu") else 4)
     n_workers = max(1, min(n_workers, len(loso_folds)))
     mode_tag = "smoke" if args.smoke else "full"
@@ -799,10 +850,38 @@ def main():
     print(out, flush=True)
 
     raw_hashes = verify_raw(all_data)
+    resume_cfg = dict(
+        script_sha256=checksum(Path(__file__)),
+        mode=mode_tag,
+        arms=requested_arms,
+        loso_folds=loso_folds,
+        seeds=1 if args.smoke else args.seeds,
+        spectral_epochs=2 if args.smoke else args.spectral_epochs,
+        spectral_swa_start=2 if args.smoke else args.spectral_swa_start,
+        conn_epochs=2 if args.smoke else args.conn_epochs,
+        conn_swa_start=2 if args.smoke else args.conn_swa_start,
+        ref_epochs=1 if args.smoke else args.ref_epochs,
+        lr=float(args.lr),
+        emg_cons_weight=float(args.emg_cons_weight),
+        save_checkpoints=bool(args.save_checkpoints),
+        raw_sha256=raw_hashes,
+    )
+    resume_cfg_path = out / "_resume_config.json"
+    if args.resume is not None:
+        if not resume_cfg_path.exists():
+            raise ValueError(f"--resume requires matching {resume_cfg_path}, which does not exist")
+        prev_cfg = json.loads(resume_cfg_path.read_text(encoding="utf-8"))
+        mismatches = [k for k in resume_cfg if prev_cfg.get(k) != resume_cfg[k]]
+        if mismatches:
+            raise ValueError(f"--resume configuration mismatch on keys: {mismatches}")
+    else:
+        resume_cfg_path.write_text(json.dumps(resume_cfg, indent=2), encoding="utf-8")
+
     all_rest = all_data[all_data["dataset"].eq(REST)]
     pred_frames = []
     win_frames = []
     omission_frames = []
+    stability_frames = []
     fold_metas = []
 
     with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -842,19 +921,22 @@ def main():
                                 pred_frames.append(pd.read_csv(shard_dir / f"{tag}_preds.csv"))
                                 win_frames.append(pd.read_csv(shard_dir / f"{tag}_wins.csv"))
                                 omission_frames.append(pd.read_csv(shard_dir / f"{tag}_omissions.csv"))
+                                stability_frames.append(pd.read_csv(shard_dir / f"{tag}_stability.csv"))
                                 fold_metas.append(json.loads(done_flag.read_text(encoding="utf-8")))
                                 continue
-                            p_df, w_df, o_df, meta = run_single_fold_arm(
+                            p_df, w_df, o_df, s_df, meta = run_single_fold_arm(
                                 torch, arm_name, k, cache_t, labels_t, ch_prior,
                                 all_rest, paired_rest, photo, matched, args, device, out,
                             )
                             p_df.to_csv(shard_dir / f"{tag}_preds.csv", index=False)
                             w_df.to_csv(shard_dir / f"{tag}_wins.csv", index=False)
                             o_df.to_csv(shard_dir / f"{tag}_omissions.csv", index=False)
+                            s_df.to_csv(shard_dir / f"{tag}_stability.csv", index=False)
                             done_flag.write_text(json.dumps(meta), encoding="utf-8")
                             pred_frames.append(p_df)
                             win_frames.append(w_df)
                             omission_frames.append(o_df)
+                            stability_frames.append(s_df)
                             fold_metas.append(meta)
                             print(f"[{arm_name}] LOSO fold {k:02d}/{len(subjects_73)} ({meta['subject']}) done in {meta['elapsed_seconds']:.1f}s", flush=True)
                     del cache_t
@@ -902,15 +984,14 @@ def main():
                             pred_frames.append(pd.read_csv(shard_dir / f"{tag}_preds.csv"))
                             win_frames.append(pd.read_csv(shard_dir / f"{tag}_wins.csv"))
                             omission_frames.append(pd.read_csv(shard_dir / f"{tag}_omissions.csv"))
+                            stability_frames.append(pd.read_csv(shard_dir / f"{tag}_stability.csv"))
                             fold_metas.append(json.loads((shard_dir / f"{tag}.json").read_text(encoding="utf-8")))
-            if shard_dir.exists():
-                shutil.rmtree(shard_dir)
         finally:
             close_memmap(cache_mm)
 
     pred_df = pd.concat(pred_frames, ignore_index=True)
 
-    # Fit strict per-LOSO-fold resting log-odds ensemble stacks (0 external ML deps)
+    # Fixed equal-weight resting ensembles (0 learned cross-participant parameters -> strictly disjoint LOSO)
     ec_arms = {
         arm: g.copy()
         for arm, g in pred_df[pred_df["condition"] == "eyes_closed"].groupby("arm")
@@ -918,13 +999,16 @@ def main():
     stack_dfs = []
     if {"connectivity_cdan_extra87", "bandpower"} <= set(ec_arms):
         stack_dfs.append(
-            fit_loso_logistic_stack(ec_arms, ["connectivity_cdan_extra87", "bandpower"], loso_folds, "rest_logit_conn_bp")
+            build_fixed_weight_ensemble(ec_arms, ["connectivity_cdan_extra87", "bandpower"], "rest_equal_prob_conn_bp", space="prob")
+        )
+        stack_dfs.append(
+            build_fixed_weight_ensemble(ec_arms, ["connectivity_cdan_extra87", "bandpower"], "rest_equal_logodds_conn_bp", space="logodds")
         )
     if {"connectivity_cdan_extra87", "bandpower", "spectral_source_extra87"} <= set(ec_arms):
         stack_dfs.append(
-            fit_loso_logistic_stack(
+            build_fixed_weight_ensemble(
                 ec_arms, ["connectivity_cdan_extra87", "bandpower", "spectral_source_extra87"],
-                loso_folds, "rest_logit_3models",
+                "rest_equal_prob_3models", space="prob",
             )
         )
     if stack_dfs:
@@ -938,13 +1022,8 @@ def main():
     if omission_frames:
         om_all = pd.concat(omission_frames, ignore_index=True)
         om_all.to_csv(out / "window_omissions.csv", index=False)
-        stab = (
-            om_all.groupby(["arm", "subject", "diagnosis"], sort=True)
-            .agg(windows=("changed", "size"), flips=("changed", "sum"))
-            .reset_index()
-        )
-        stab["eligible"] = stab["windows"] > 1
-        stab.loc[~stab["eligible"], "flips"] = np.nan
+    if stability_frames:
+        stab = pd.concat(stability_frames, ignore_index=True).sort_values(["arm", "subject"]).reset_index(drop=True)
         stab.to_csv(out / "participant_stability.csv", index=False)
 
     # Summary metrics (3-class + full binary decomposition)
@@ -972,8 +1051,9 @@ def main():
         ("spectral_emg_robust", "spectral_paired_distill", eq_df, "loso_emg_robust_vs_paired_distill_photic"),
         ("spectral_emg_robust", "connectivity_cdan_extra87", eq_df, "loso_emg_robust_vs_conn_cdan_photic"),
         ("spectral_emg_robust", "bandpower", eq_df, "loso_emg_robust_vs_bandpower_photic"),
-        ("rest_logit_conn_bp", "connectivity_cdan_extra87", ec_df, "loso_rest_logit_conn_bp_vs_conn_ec"),
-        ("rest_logit_conn_bp", "bandpower", ec_df, "loso_rest_logit_conn_bp_vs_bp_ec"),
+        ("rest_equal_prob_conn_bp", "connectivity_cdan_extra87", ec_df, "loso_rest_equal_prob_conn_bp_vs_conn_ec"),
+        ("rest_equal_logodds_conn_bp", "connectivity_cdan_extra87", ec_df, "loso_rest_equal_logodds_conn_bp_vs_conn_ec"),
+        ("rest_equal_prob_conn_bp", "bandpower", ec_df, "loso_rest_equal_prob_conn_bp_vs_bp_ec"),
         ("connectivity_cdan_extra87", "spectral_emg_robust", ec_df, "loso_conn_vs_emg_robust_ec"),
     ]:
         l_sub = grp_df[grp_df["arm"] == left]
@@ -1003,10 +1083,16 @@ def main():
     (out / "comparisons.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
 
     device_arg = torch.device(args.device)
+    ensemble_arms = [
+        name for name in ("rest_equal_prob_conn_bp", "rest_equal_logodds_conn_bp", "rest_equal_prob_3models")
+        if name in pred_df["arm"].unique()
+    ]
     record = dict(
         mode=mode_tag,
-        evaluation_protocol="73-fold Leave-One-Subject-Out (LOSO) with fixed CosineAnnealingLR + SWA (no inner validation loops)",
-        arms=requested_arms + ([ "rest_logit_conn_bp"] if "rest_logit_conn_bp" in pred_df["arm"].unique() else []) + (["rest_logit_3models"] if "rest_logit_3models" in pred_df["arm"].unique() else []),
+        analysis_type="LOSO sensitivity analysis (differs from canonical 5-fold CV in partition, 5 vs 3 seeds, and fixed SWA schedule without inner validation loops)",
+        evaluation_protocol="73-fold Leave-One-Subject-Out (LOSO) with fixed CosineAnnealingLR + SWA (strictly participant-disjoint)",
+        ensemble_rule="Fixed equal weights (0 cross-participant fitted stacking weights)",
+        arms=requested_arms + ensemble_arms,
         folds_completed=len(loso_folds),
         refit_seeds=1 if args.smoke else args.seeds,
         workers=n_workers,
@@ -1030,6 +1116,10 @@ def main():
         },
     )
     (out / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+    if shard_dir.exists():
+        shutil.rmtree(shard_dir)
+    if resume_cfg_path.exists():
+        resume_cfg_path.unlink()
 
     print("\n=== 73-Fold LOSO Metrics ===")
     print(met_df.to_string(index=False))
