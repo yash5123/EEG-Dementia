@@ -126,7 +126,7 @@ def fit_emg_fold(
     source_rng = np.random.default_rng(seed)
     target_rng = np.random.default_rng(seed + 10000)
     mode = "paired_distill" if target is not None else "source_only"
-    model = make_dual_model(torch, mode=mode, two_head=False).to(device)
+    model = make_dual_model(torch, mode=mode, two_head=False, n_time=cache.shape[-1]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1)
     weights = class_weights(torch, source, device, True)

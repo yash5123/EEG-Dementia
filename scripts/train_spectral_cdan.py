@@ -93,16 +93,16 @@ def sample_target_matched(target_groups, target_len, rng, per_person):
     return np.concatenate(chunks)[:target_len]
 
 
-def make_spectral_extractor(torch):
+def make_spectral_extractor(torch, n_time=N_TIME):
     """Build GPU/CPU Hann-windowed spectral extractor returning scale-invariant log band ratios & topographies."""
     nn = torch.nn
 
     class SpectralFeatures(nn.Module):
         def __init__(self):
             super().__init__()
-            hann = torch.hann_window(N_TIME, periodic=True)
+            hann = torch.hann_window(n_time, periodic=True)
             self.register_buffer("window", hann)
-            freqs = torch.fft.rfftfreq(N_TIME, d=1.0 / FS)
+            freqs = torch.fft.rfftfreq(n_time, d=1.0 / FS)
             masks = []
             for idx, (lo, hi) in enumerate(BAND_EDGES_HZ):
                 if idx == len(BAND_EDGES_HZ) - 1:
@@ -111,7 +111,7 @@ def make_spectral_extractor(torch):
                     m = (freqs >= lo) & (freqs < hi)
                 masks.append(m.to(torch.float32))
             # Shape: (n_freqs, n_bands); PSD * band_mat integrates power per band.
-            df = FS / float(N_TIME)
+            df = FS / float(n_time)
             band_mat = torch.stack(masks, dim=1) * df
             self.register_buffer("band_mat", band_mat)
             self.norm_scale = float(FS * (hann.pow(2).sum()))
@@ -131,7 +131,7 @@ def make_spectral_extractor(torch):
     return SpectralFeatures()
 
 
-def make_dual_model(torch, mode="cdan", bottleneck_dim=64, *, two_head=False):
+def make_dual_model(torch, mode="cdan", bottleneck_dim=64, *, two_head=False, n_time=N_TIME):
     """Build GroupNorm multi-scale temporal + spectral fusion encoder with diagnosis and domain heads."""
     nn = torch.nn
     F = nn.functional
@@ -171,7 +171,7 @@ def make_dual_model(torch, mode="cdan", bottleneck_dim=64, *, two_head=False):
     class SpectralBranch(nn.Module):
         def __init__(self, in_bins=len(BAND_EDGES_HZ) * 2, out_dim=48):
             super().__init__()
-            self.extractor = make_spectral_extractor(torch)
+            self.extractor = make_spectral_extractor(torch, n_time)
             self.per_ch = nn.Conv1d(in_bins, 16, kernel_size=1)
             self.mix = nn.Sequential(
                 nn.Flatten(),
