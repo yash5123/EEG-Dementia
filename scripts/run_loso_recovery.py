@@ -1,4 +1,4 @@
-"""Fixed Original 2 s + Strict 1.6 s EMG-robust LOSO sensitivity analysis."""
+"""Locked LOSO comparison with Original. Use --fir-e for Experiment E alone, otherwise Strict."""
 
 import argparse
 from datetime import datetime, timezone
@@ -48,6 +48,12 @@ PIN = {
     "photic_window_predictions.csv": "e3d020ce48ef24ca321dde948cab46fbfb5b168c7b1ddfbb3048c95abc0fe2b3",
 }
 OUTPUT = OUTPUTS / "loso_emg_original_strict"
+FIR_RUN = ROOT / "results/filter_consistency/20261214T083216419099Z_full"
+FIR_PINS = {
+    FIR_RUN / "run.json": "51c449d36a473144f837d92b2a4feed32673de00c9c6231cc806d8f842910937",
+    FIR_RUN / "fir_range_flags.csv": "41504cfaa93c9e608d952d4df452d1ebef68d9de527d1952381a413819382081",
+    FIR_RUN / "matched_windows.csv": "4b7bc61d74503408405f4aa4e2a77483e0498ba07f9ea7eebbecc6eb7d00e209",
+}
 PRIMARY = "photic_equal_rate"
 CONDITIONS = [PRIMARY, "photic", "eyes_closed", "eyes_closed_matched"]
 COORDS = ["subject", "start_sample", "end_sample", "nominal_hz"]
@@ -71,9 +77,65 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def cohort():
-    frames, _, matched = recovery.load_data()
-    rows = frames["strict"].copy()
+def fir_rows():
+    from train_filter_consistency import m
+
+    for path, expected in FIR_PINS.items():
+        check(digest(path) == expected, "Changed Experiment E input " + path.name)
+    _, rest, photo, matched, _ = m.data()
+    pd.testing.assert_frame_equal(
+        matched.reset_index(drop=True), pd.read_csv(FIR_RUN / "matched_windows.csv"), check_dtype=False
+    )
+    rows = pd.concat([rest, photo], verify_integrity=True)
+    check(rows.end_sample.sub(rows.start_sample).eq(1000).all(), "Invalid 2 s window")
+    return rows, matched
+
+
+def build_fir_cache(rows, path):
+    from train_filter_consistency import m, reflected
+
+    hashes = m.verify_files(rows)
+    check(
+        hashes == json.loads((FIR_RUN / "run.json").read_text())["raw_sha256"], "Experiment E data changed"
+    )
+    inventory = (
+        pd.read_csv(recovery.TABLES / "recordings.csv")
+        .query("source=='raw'")
+        .set_index(["subject", "dataset"])
+    )
+    flags = pd.read_csv(FIR_RUN / "fir_range_flags.csv")
+    keys = ["subject", "dataset", "start_sample"]
+    expected = flags[(flags.dataset == REST) | flags.packed]
+    observed = []
+    cache = np.memmap(path, dtype="float32", mode="w+", shape=(len(rows), 19, 1000))
+    try:
+        for (sid, ds), group in rows.groupby(["subject", "dataset"]):
+            rec = inventory.loc[sid, ds]
+            _, raw, names = recovery.read_signal(rec)
+            check(names == CHANNELS and group.diagnosis.eq(rec.diagnosis).all(), sid + " raw metadata")
+            for row in group.itertuples():
+                z = reflected(raw[:, row.start_sample : row.end_sample])
+                check(np.isfinite(z).all(), sid + " nonfinite FIR input")
+                if not recovery.tests(z)[0]:
+                    observed.append((sid, ds, row.start_sample))
+                cache[row.Index] = (z - z.mean(axis=0)) / 20.0
+        # Preserve the original eligibility mask, including the flags recorded in Experiment E.
+        check(
+            sorted(observed) == sorted(expected[keys].itertuples(index=False, name=None)),
+            "FIR flags changed",
+        )
+        cache.flush()
+    finally:
+        close_memmap(cache)
+    return hashes
+
+
+def cohort(fir_e=False):
+    if fir_e:
+        rows, matched = fir_rows()
+    else:
+        frames, _, matched = recovery.load_data()
+        rows = frames["strict"].copy()
     rows["matched"] = rows.index.isin(matched.index)
     rows = rows.reset_index(drop=True)
     people = rows[["subject", "diagnosis"]].drop_duplicates().sort_values("subject").reset_index(drop=True)
@@ -228,9 +290,9 @@ def fit_fold(cache, rows, k, device, cfg):
     )
 
 
-def worker(rank, workers, todo, rows, cache_path, out, device, cfg, signature):
+def worker(rank, workers, todo, rows, cache_path, out, device, cfg, signature, samples):
     torch.set_num_threads(1)
-    mem = np.memmap(cache_path, mode="c", dtype=np.float32, shape=(len(rows), 19, SAMPLES))
+    mem = np.memmap(cache_path, mode="c", dtype=np.float32, shape=(len(rows), 19, samples))
     cache = torch.from_numpy(mem).to(device)
     for k in todo[rank::workers]:
         result = fit_fold(cache, rows, k, device, cfg)
@@ -240,7 +302,7 @@ def worker(rank, workers, todo, rows, cache_path, out, device, cfg, signature):
         )
 
 
-def report(out, people, rows, ref, cfg, signature, smoke):
+def report(out, people, rows, ref, cfg, signature, smoke, *, fir_e=False):
     parts = []
     for r in people.itertuples():
         k = r.test_fold
@@ -254,10 +316,10 @@ def report(out, people, rows, ref, cfg, signature, smoke):
             "Incompatible result shard",
         )
         parts.append(part)
-    strict = pd.DataFrame([p for part in parts for p in part["predictions"]])
+    candidate = pd.DataFrame([p for part in parts for p in part["predictions"]])
     w = pd.DataFrame([p for part in parts for p in part["windows"]])
-    validate(strict, w, people, rows[(rows.dataset == PHOTO) & rows.subject.isin(people.subject)])
-    w.to_csv(out / "strict_photic_windows.csv", index=False)
+    validate(candidate, w, people, rows[(rows.dataset == PHOTO) & rows.subject.isin(people.subject)])
+    w.to_csv(out / ("fir_e_photic_windows.csv" if fir_e else "strict_photic_windows.csv"), index=False)
     pd.DataFrame(
         [
             {k: v for k, v in p.items() if k in ("fold", "subject", "elapsed_seconds", "seeds")}
@@ -272,10 +334,15 @@ def report(out, people, rows, ref, cfg, signature, smoke):
         return aligned
 
     a = align(ref[ref.subject.isin(people.subject)])
-    b = align(strict)
+    b = align(candidate)
     check(a.index.equals(b.index), "Mismatched held-out predictions")
     scores, predictions, changes, contrasts = [], [], [], {}
-    for arm, prob in [("original", a), ("strict", b), ("original_strict", (a + b) / 2)]:
+    arms = (
+        [("original", a), ("E", b)]
+        if fir_e
+        else [("original", a), ("strict", b), ("original_strict", (a + b) / 2)]
+    )
+    for arm, prob in arms:
         df = prob.reset_index()
         validate_probs(df)
         df["prediction"] = df[C].idxmax(axis=1)
@@ -301,7 +368,12 @@ def report(out, people, rows, ref, cfg, signature, smoke):
             change[g.arm.iloc[0]] = g.prediction
         changes.append(change)
         if not smoke:
-            contrasts[cond] = {g.arm.iloc[0]: paired_bootstrap_by_subject(groups[2], g) for g in groups[:2]}
+            if fir_e:
+                contrasts[cond] = {"E_minus_original": paired_bootstrap_by_subject(groups[1], groups[0])}
+            else:
+                contrasts[cond] = {
+                    g.arm.iloc[0]: paired_bootstrap_by_subject(groups[2], g) for g in groups[:2]
+                }
     pd.concat(predictions).to_csv(out / "participant_predictions.csv", index=False)
     pd.concat(changes).to_csv(out / "participant_changes.csv", index=False)
     metrics = pd.DataFrame(scores)
@@ -320,14 +392,29 @@ def main():
     for flag in ("verify-data", "train", "smoke"):
         mode.add_argument("--" + flag, action="store_true")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
+    parser.add_argument(
+        "--fir-e", action="store_true", help="Compare 2 s reflected FIR E alone with archived Original"
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--resume", type=Path, help="Incomplete full run directory")
     args = parser.parse_args()
     check(not args.resume or args.train, "Resume requires --train")
     if not args.verify_data and args.device == "cuda":
         check(torch.cuda.is_available(), "CUDA unavailable")
-    rows, people = cohort()
+    output = OUTPUTS / "loso_fir_e" if args.fir_e else OUTPUT
+    samples = 1000 if args.fir_e else SAMPLES
+    rows, people = cohort(args.fir_e)
     ref, old_hashes = original(people)
+    if args.fir_e:
+        for cond, mask in [
+            ("eyes_closed", rows.dataset == REST),
+            ("eyes_closed_matched", rows.matched),
+            ("photic", rows.dataset == PHOTO),
+            (PRIMARY, rows.dataset == PHOTO),
+        ]:
+            counts = rows[mask].groupby("subject").size()
+            observed = ref[ref.condition == cond].set_index("subject").windows.sort_index()
+            check(counts.equals(observed), "Different Original and E exposure for " + cond)
     log = []
     for k in people.test_fold:
         src, tgt, held = partition(rows, k)
@@ -335,15 +422,23 @@ def main():
             log.append(
                 dict(fold=k, role=role, subjects="|".join(sorted(part.subject.unique())), windows=len(part))
             )
-    print("Verified 73 LOSO splits and archived 2 s predictions. Checking Strict 1.6 s data.", flush=True)
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
-        path = Path(tmp) / "strict.bin"
-        cache, hashes = recovery.build_cache(rows, set(rows.index), path)
-        close_memmap(cache)
+    name = "FIR E 2 s" if args.fir_e else "Strict 1.6 s"
+    print(f"Verified 73 LOSO splits and archived 2 s predictions. Checking {name} data.", flush=True)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        path = Path(tmp) / "eeg.bin"
+        if args.fir_e:
+            from train_masked_emg import PINS
+
+            pins = {**PINS, **FIR_PINS}
+            hashes = build_fir_cache(rows, path)
+        else:
+            pins = recovery.PINNED
+            cache, hashes = recovery.build_cache(rows, set(rows.index), path)
+            close_memmap(cache)
         common = {k: h for k, h in hashes.items() if not k.endswith("_events.tsv")}
         check(len(common) == 219 and common.items() <= old_hashes.items(), "Different raw recordings")
-        print(f"Verified {len(hashes)} EEG and event files, {len(rows)} Strict windows.", flush=True)
+        print(f"Verified {len(hashes)} EEG and event files, {len(rows)} {name} windows.", flush=True)
         if args.verify_data:
             return
         cfg = SCHEDULE.copy()
@@ -363,10 +458,14 @@ def main():
             schedule=cfg,
             seed_rule="42 + 100 * fold + i, i starts at zero",
             primary=PRIMARY,
-            rule="Equal rate within each model, then arithmetic mean of probabilities 50/50",
+            rule=(
+                "E minus Original, equal rate, separate predictions without fusion"
+                if args.fir_e
+                else "Equal rate within each model, then arithmetic mean of probabilities 50/50"
+            ),
             reference=ARCHIVE.relative_to(ROOT).as_posix(),
             reference_lf_sha256=PIN,
-            inputs_lf_sha256={p.relative_to(ROOT).as_posix(): v for p, v in recovery.PINNED.items()},
+            inputs_lf_sha256={p.relative_to(ROOT).as_posix(): v for p, v in pins.items()},
             scripts_lf_sha256={p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(scripts)},
             raw_sha256=hashes,
             device=args.device,
@@ -378,17 +477,27 @@ def main():
             scipy=scipy.__version__,
             paired_bootstrap=dict(seed=42, replicates=20000, strata="diagnosis"),
         )
+        if args.fir_e:
+            protocol.update(
+                arm="E",
+                initialization="scratch",
+                samples=samples,
+                classes=C,
+                preprocessing="201-tap 40 Hz FIR, reflected 100 samples within each edge, linear detrend, CAR / 20",
+                eligibility="Frozen, retain all 24829 resting and 255 packed photic windows, 221 matched rest",
+                fir_run=FIR_RUN.relative_to(ROOT).as_posix(),
+            )
         signature = sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
         if args.resume:
             out = args.resume.resolve()
-            check(out.parent == OUTPUT.resolve() and out.name.endswith("_full"), "Invalid resume directory")
+            check(out.parent == output.resolve() and out.name.endswith("_full"), "Invalid resume directory")
             meta = json.loads((out / "run.json").read_text())
             check(
                 meta["signature"] == signature and meta["status"] == "running",
                 "Different protocol or completed run",
             )
         else:
-            out = OUTPUT / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + mode)
+            out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + mode)
             out.mkdir()
             (out / "folds").mkdir()
             git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
@@ -406,14 +515,14 @@ def main():
         rows[rows.matched].to_csv(out / "matched_windows.csv", index=False)
         todo = [k for k in people.test_fold if not (out / "folds" / f"{k:02d}.json").exists()]
         workers = min(len(todo), args.workers)
-        params = (workers, todo, rows, path, out, args.device, cfg, signature)
+        params = (workers, todo, rows, path, out, args.device, cfg, signature, samples)
         if workers == 1:
             worker(0, *params)
         elif workers > 1:
             for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
                 os.environ[key] = "1"
             torch.multiprocessing.spawn(worker, args=params, nprocs=workers, join=True)
-        report(out, people, rows, ref, cfg, signature, args.smoke)
+        report(out, people, rows, ref, cfg, signature, args.smoke, fir_e=args.fir_e)
         meta.update(
             status="complete",
             folds_completed=len(people),
