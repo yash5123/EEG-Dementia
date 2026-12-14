@@ -102,6 +102,8 @@ def fit_emg_fold(
     horizon_epochs=MAX_EPOCHS,
     teacher_epochs=8,
     emg_cons_weight=0.5,
+    encoder_state=None,
+    validation_cache=None,
 ):
     """Train one inner or outer EMG-robust paired-distillation fold."""
     if validation is not None and target is not None and set(target.subject).intersection(validation.subject):
@@ -127,6 +129,9 @@ def fit_emg_fold(
     target_rng = np.random.default_rng(seed + 10000)
     mode = "paired_distill" if target is not None else "source_only"
     model = make_dual_model(torch, mode=mode, two_head=False, n_time=cache.shape[-1]).to(device)
+    if encoder_state is not None:
+        for name in ("temporal", "spectral", "fuse"):
+            getattr(model, name).load_state_dict(encoder_state[name], strict=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1)
     weights = class_weights(torch, source, device, True)
@@ -199,7 +204,9 @@ def fit_emg_fold(
 
         scheduler.step()
         if validation is not None:
-            val_pred, _ = predict_models(torch, [model], cache, validation, device)
+            val_pred, _ = predict_models(
+                torch, [model], cache if validation_cache is None else validation_cache, validation, device
+            )
             score = recalls(val_pred).mean()
             sl, cl, dl = (totals / len(src)).tolist()
             history.append(dict(
