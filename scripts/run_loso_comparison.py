@@ -340,7 +340,7 @@ def predict_models_cached(torch, models, cache_t, rows, device):
     for m in models:
         m.eval()
     probs = []
-    idx_all = torch.as_tensor(rows.index.to_numpy(), dtype=torch.long, device=device)
+    idx_all = torch.as_tensor(rows.index.to_numpy(copy=True), dtype=torch.long, device=device)
     with torch.inference_mode():
         for start in range(0, len(idx_all), BATCH):
             x = cache_t[idx_all[start : start + BATCH]]
@@ -374,7 +374,7 @@ def train_spectral_paired_seed(
     # Step 1: fit source-only resting reference on dev resting EEG
     torch.manual_seed(seed + 50000)
     ref_rng = np.random.default_rng(seed + 50000)
-    ref_model = make_dual_model(torch, mode="source_only", two_head=False).to(device)
+    ref_model = make_dual_model(torch, mode="source_only", two_head=False, n_time=cache_t.shape[-1]).to(device)
     ref_opt = torch.optim.AdamW(ref_model.parameters(), lr=lr, weight_decay=2e-2)
     ref_sched = torch.optim.lr_scheduler.CosineAnnealingLR(ref_opt, T_max=max(ref_epochs, 1), eta_min=lr * 0.1)
     weights = class_weights(torch, source, device, True)
@@ -423,7 +423,7 @@ def train_spectral_paired_seed(
     torch.manual_seed(seed)
     src_rng = np.random.default_rng(seed)
     tgt_rng = np.random.default_rng(seed + 10000)
-    model = make_dual_model(torch, mode="paired_distill", two_head=False).to(device)
+    model = make_dual_model(torch, mode="paired_distill", two_head=False, n_time=cache_t.shape[-1]).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=lr * 0.1)
 
