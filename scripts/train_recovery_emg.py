@@ -271,16 +271,20 @@ def fit(cache, parts, device, seed, epochs, smoke):
     )
 
 
-def train_arm(data, matched, cache, out, device, smoke):
+def train_arm(data, matched, cache, out, device, smoke, *, fit_fn=fit, max_epochs=MAX_EPOCHS):
     out.mkdir()
-    epochs, seeds = (1, 1) if smoke else (MAX_EPOCHS, 3)
+    epochs, seeds = (1, 1) if smoke else (max_epochs, 3)
     predictions, windows, history, details = [], [], [], []
     start = time.perf_counter()
     for outer in ([1] if smoke else range(1, 6)):
         scores = []
         for inner in sorted(set(range(1, 6)) - {outer}):
             seed = SEED + 10 * outer + inner
-            _, hist = fit(cache, split(data, matched, outer, inner), device, seed, epochs, smoke)
+            _, hist = fit_fn(cache, split(data, matched, outer, inner), device, seed, epochs, smoke)
+            check(
+                len(hist) == epochs and np.isfinite(pd.DataFrame(hist).to_numpy()).all(),
+                "Incomplete or nonfinite validation history",
+            )
             scores.append([r["balanced_accuracy"] for r in hist])
             history.extend(dict(outer=outer, inner=inner, seed=seed, **r) for r in hist)
             if smoke:
@@ -290,7 +294,7 @@ def train_arm(data, matched, cache, out, device, smoke):
         models = []
         refit_seeds = [SEED + 100 * outer + i for i in range(seeds)]
         for seed in refit_seeds:
-            model, _ = fit(cache, split(data, matched, outer), device, seed, chosen, smoke)
+            model, _ = fit_fn(cache, split(data, matched, outer), device, seed, chosen, smoke)
             models.append(model)
         torch.save({f"seed_{i}": m.state_dict() for i, m in enumerate(models)}, out / f"fold_{outer}.pt")
         test = data[data.test_fold == outer]
@@ -391,8 +395,8 @@ def comparisons(out, predictions, smoke):
     (out / "comparisons.json").write_text(json.dumps(summaries, indent=2))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_recovery(*, description, directory, fit_fn, max_epochs, compare, metadata, scripts=()):
+    parser = argparse.ArgumentParser(description=description)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--verify-data", action="store_true")
     action.add_argument("--smoke", action="store_true")
@@ -430,7 +434,7 @@ def main():
             f"{arm}: 73 participants, 20 inner splits, 5 refits, {len(data[data.dataset==PHOTO])} photic windows",
             flush=True,
         )
-    target = OUTPUTS / "recovery_emg_1600ms"
+    target = OUTPUTS / directory
     target.mkdir(parents=True, exist_ok=True)
     mode = "smoke" if args.smoke else "full"
     with tempfile.TemporaryDirectory(dir=target) as temp:
@@ -449,8 +453,17 @@ def main():
             pd.DataFrame(log).to_csv(out / "split_audit.csv", index=False)
             predictions = {}
             for arm, data in frames.items():
-                predictions[arm] = train_arm(data, matched, cache, out / arm, device, args.smoke)
-            comparisons(out, predictions, args.smoke)
+                predictions[arm] = train_arm(
+                    data,
+                    matched,
+                    cache,
+                    out / arm,
+                    device,
+                    args.smoke,
+                    fit_fn=fit_fn,
+                    max_epochs=max_epochs,
+                )
+            compare(out, predictions, args.smoke)
             files = [
                 "train_recovery_emg",
                 "audit_photic_recovery",
@@ -462,22 +475,17 @@ def main():
                 "run_emg_robust_distillation",
                 "evaluate_equal_rate_photic",
                 "evaluate_frozen_photic",
+                *scripts,
             ]
             record = dict(
                 mode=mode,
-                primary="strict vs original, photic_equal_rate, 73 participants",
-                sensitivity="standard vs original and strict vs standard",
-                reference=REFERENCE.relative_to(ROOT).as_posix(),
+                **metadata(args.smoke),
                 seed=SEED,
                 epoch_selection="smoothed inner balanced accuracy on common resting controls",
-                max_epochs=1 if args.smoke else MAX_EPOCHS,
-                reference_epochs=1 if args.smoke else 8,
-                reference_seed_offset=50000,
+                max_epochs=1 if args.smoke else max_epochs,
                 learning_rate=0.0005,
                 weight_decay=0.02,
-                consistency=0.5,
                 batch=BATCH,
-                samples_per_person=PER_PERSON,
                 classes=CLASSES.tolist(),
                 channels=CHANNELS,
                 fs=FS,
@@ -485,7 +493,6 @@ def main():
                 context_per_side=PAD,
                 filter_taps=TAPS.tolist(),
                 preprocessing="valid FIR, linear detrending, CAR / 20 uV",
-                spectral_bands=BAND_EDGES_HZ,
                 python=platform.python_version(),
                 numpy=np.__version__,
                 pandas=pd.__version__,
@@ -507,6 +514,30 @@ def main():
             print("Completed", out, flush=True)
         finally:
             close_memmap(cache)
+
+
+def emg_metadata(smoke):
+    return dict(
+        primary="strict vs original, photic_equal_rate, 73 participants",
+        sensitivity="standard vs original and strict vs standard",
+        reference=REFERENCE.relative_to(ROOT).as_posix(),
+        reference_epochs=1 if smoke else 8,
+        reference_seed_offset=50000,
+        consistency=0.5,
+        samples_per_person=PER_PERSON,
+        spectral_bands=BAND_EDGES_HZ,
+    )
+
+
+def main():
+    run_recovery(
+        description=__doc__,
+        directory="recovery_emg_1600ms",
+        fit_fn=fit,
+        max_epochs=MAX_EPOCHS,
+        compare=comparisons,
+        metadata=emg_metadata,
+    )
 
 
 if __name__ == "__main__":

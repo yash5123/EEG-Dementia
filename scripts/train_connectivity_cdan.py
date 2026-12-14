@@ -38,25 +38,28 @@ CLEAN_BAND_EDGES_HZ = (
 )
 
 
-def harmonic_notch_mask(torch, half_width_hz=0.6):
+def harmonic_notch_mask(torch, half_width_hz=None, *, n_time=N_TIME):
     """Build rfft gain mask attenuating SSVEP fundamental/harmonic bins uniformly across domains."""
-    freqs = torch.fft.rfftfreq(N_TIME, d=1.0 / FS)
+    # Keep the centre bin and its two neighbours suppressed at both supported lengths.
+    if half_width_hz is None:
+        half_width_hz = max(0.6, FS / n_time)
+    freqs = torch.fft.rfftfreq(n_time, d=1.0 / FS)
     mask = torch.ones_like(freqs)
     for h in HARMONICS_HZ:
         mask[(freqs - h).abs() <= half_width_hz] = 0.0
     return freqs, mask
 
 
-def make_clean_spectral_extractor(torch):
+def make_clean_spectral_extractor(torch, *, n_time=N_TIME):
     """Extract harmonic-free alpha-decoupled spectral ratios, scalp contrasts and 1/f slopes."""
     nn = torch.nn
 
     class CleanSpectralFeatures(nn.Module):
         def __init__(self):
             super().__init__()
-            hann = torch.hann_window(N_TIME, periodic=True)
+            hann = torch.hann_window(n_time, periodic=True)
             self.register_buffer("window", hann)
-            freqs, clean = harmonic_notch_mask(torch)
+            freqs, clean = harmonic_notch_mask(torch, n_time=n_time)
             clean_bool = clean > 0.5
             masks = []
             for idx, (lo, hi) in enumerate(CLEAN_BAND_EDGES_HZ):
@@ -65,7 +68,9 @@ def make_clean_spectral_extractor(torch):
                 else:
                     m = clean_bool & (freqs >= lo) & (freqs < hi)
                 masks.append(m.to(torch.float32))
-            df = FS / float(N_TIME)
+            if any(not m.any() for m in masks):
+                raise ValueError("No frequencies left in a connectivity spectral band")
+            df = FS / float(n_time)
             self.register_buffer("band_mat", torch.stack(masks, dim=1) * df)
 
             slope_mask = clean_bool & (freqs >= 2.0) & (freqs <= 40.0)
@@ -93,7 +98,7 @@ def make_clean_spectral_extractor(torch):
     return CleanSpectralFeatures()
 
 
-def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_dropout=0.30):
+def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_dropout=0.30, n_time=N_TIME):
     """Build harmonic-notched temporal + clean spectral + 19x19 connectivity encoder with CDAN head."""
     nn = torch.nn
     F = nn.functional
@@ -101,12 +106,12 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
     class HarmonicNotch(nn.Module):
         def __init__(self):
             super().__init__()
-            _, mask = harmonic_notch_mask(torch)
+            _, mask = harmonic_notch_mask(torch, n_time=n_time)
             self.register_buffer("mask", mask)
 
         def forward(self, x):
             xf = torch.fft.rfft(x, dim=-1) * self.mask
-            return torch.fft.irfft(xf, n=N_TIME, dim=-1)
+            return torch.fft.irfft(xf, n=x.size(-1), dim=-1)
 
     class MultiScaleTemporalBranch(nn.Module):
         def __init__(self, out_dim=48):
@@ -137,7 +142,7 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
     class CleanSpectralBranch(nn.Module):
         def __init__(self, out_dim=48):
             super().__init__()
-            self.extractor = make_clean_spectral_extractor(torch)
+            self.extractor = make_clean_spectral_extractor(torch, n_time=n_time)
             in_bins = len(CLEAN_BAND_EDGES_HZ) * 2 + 1
             self.per_ch = nn.Conv1d(in_bins, 16, kernel_size=1)
             self.mix = nn.Sequential(
@@ -170,7 +175,7 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
             xc = x - x.mean(dim=-1, keepdim=True)
             std = xc.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-5)
             xn = xc / std
-            corr = torch.bmm(xn, xn.transpose(1, 2)) / float(N_TIME)
+            corr = torch.bmm(xn, xn.transpose(1, 2)) / float(x.size(-1))
             tri = corr[:, self.iu0, self.iu1].clamp(-0.98, 0.98)
             return self.net(torch.atanh(tri))
 
@@ -200,6 +205,8 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
             )
 
         def encode(self, x):
+            if x.shape[1:] != (N_CH, n_time):
+                raise ValueError(f"Expected {N_CH} channels and {n_time} samples per EEG window")
             # Spectral branch internally computes clean harmonic-masked PSD on raw CAR;
             # Temporal + Connectivity operate on uniformly harmonic-notched signal.
             xc = self.notch(x)
@@ -229,12 +236,12 @@ def augment_domain_eeg(
     if is_source and alpha_sim_prob > 0 and alpha_freqs_mask is not None:
         apply_alpha = torch.rand(x.size(0), device=x.device) < alpha_sim_prob
         if apply_alpha.any():
-            # Simulate Berger eyes-open Alpha drop (~0.18-0.55 amplitude scaling across 7.5-13.0 Hz).
+            # Simulate eyes-open alpha attenuation across 7.5-13.0 Hz.
             scale_a = torch.empty(int(apply_alpha.sum()), 1, 1, device=x.device).uniform_(0.35, 0.70)
             xf = torch.fft.rfft(x[apply_alpha], dim=-1)
             gain = 1.0 - (1.0 - scale_a) * alpha_freqs_mask
             x = x.clone()
-            x[apply_alpha] = torch.fft.irfft(xf * gain, n=N_TIME, dim=-1)
+            x[apply_alpha] = torch.fft.irfft(xf * gain, n=x.size(-1), dim=-1)
 
     if ch_jitter > 0:
         scale = torch.exp(torch.randn(x.size(0), x.size(1), 1, device=x.device) * ch_jitter)
@@ -275,17 +282,21 @@ def fit_fold(
     src_per_person=SRC_PER_PERSON,
     tgt_per_person=TGT_PER_PERSON,
     alpha_sim_prob=0.5,
+    validation_cache=None,
 ):
-    if validation is not None and target is not None and set(target.subject).intersection(validation.subject):
-        raise ValueError("Validation subject present in target adaptation data")
-    assert (labels[source.index] >= 0).all()
+    if validation is not None and set(source.subject).intersection(validation.subject):
+        raise ValueError("Validation subject present in source training data")
+    if (labels[source.index] < 0).any():
+        raise ValueError("Missing training labels")
     if target is not None:
-        assert (labels[target.index] == -1).all()
+        if not set(target.subject).issubset(source.subject) or (labels[target.index] != -1).any():
+            raise ValueError("Invalid adaptation participants or labels")
 
     torch.manual_seed(seed)
     source_rng = np.random.default_rng(seed)
     target_rng = np.random.default_rng(seed + 10000)
-    model = make_connectivity_cdan_model(torch, mode=mode).to(device)
+    n_time = cache.shape[-1]
+    model = make_connectivity_cdan_model(torch, mode=mode, n_time=n_time).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1
@@ -296,7 +307,7 @@ def fit_fold(
         (counts.to_numpy() / max(counts.sum(), 1)), dtype=torch.float32, device=device
     )
 
-    freqs = torch.fft.rfftfreq(N_TIME, d=1.0 / FS, device=device)
+    freqs = torch.fft.rfftfreq(n_time, d=1.0 / FS, device=device)
     alpha_freqs_mask = ((freqs >= 7.5) & (freqs <= 13.0)).to(torch.float32)
 
     source_groups = [g.index.to_numpy() for _, g in source.groupby("subject")]
@@ -402,7 +413,8 @@ def fit_fold(
 
         scheduler.step()
         if validation is not None:
-            val_pred, _ = predict_models(torch, [model], cache, validation, device)
+            eval_cache = cache if validation_cache is None else validation_cache
+            val_pred, _ = predict_models(torch, [model], eval_cache, validation, device)
             score = recalls(val_pred).mean()
             sl, dl, cl, il = (totals / len(src)).tolist()
             history.append(
