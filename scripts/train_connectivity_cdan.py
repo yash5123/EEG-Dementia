@@ -50,8 +50,8 @@ def harmonic_notch_mask(torch, half_width_hz=None, *, n_time=N_TIME):
     return freqs, mask
 
 
-def make_clean_spectral_extractor(torch, *, n_time=N_TIME):
-    """Extract harmonic-free alpha-decoupled spectral ratios, scalp contrasts and 1/f slopes."""
+def make_clean_spectral_extractor(torch, *, n_time=N_TIME, resting_only=False):
+    """Extract spectral ratios, scalp contrasts and 1/f slopes with optional harmonic exclusion."""
     nn = torch.nn
 
     class CleanSpectralFeatures(nn.Module):
@@ -59,8 +59,12 @@ def make_clean_spectral_extractor(torch, *, n_time=N_TIME):
             super().__init__()
             hann = torch.hann_window(n_time, periodic=True)
             self.register_buffer("window", hann)
-            freqs, clean = harmonic_notch_mask(torch, n_time=n_time)
-            clean_bool = clean > 0.5
+            if resting_only:
+                freqs = torch.fft.rfftfreq(n_time, d=1.0 / FS)
+                clean_bool = torch.ones_like(freqs, dtype=torch.bool)
+            else:
+                freqs, clean = harmonic_notch_mask(torch, n_time=n_time)
+                clean_bool = clean > 0.5
             masks = []
             for idx, (lo, hi) in enumerate(CLEAN_BAND_EDGES_HZ):
                 if idx == len(CLEAN_BAND_EDGES_HZ) - 1:
@@ -99,7 +103,7 @@ def make_clean_spectral_extractor(torch, *, n_time=N_TIME):
 
 
 def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_dropout=0.30, n_time=N_TIME):
-    """Build harmonic-notched temporal + clean spectral + 19x19 connectivity encoder with CDAN head."""
+    """Build a temporal, spectral and connectivity encoder with an optional domain head."""
     nn = torch.nn
     F = nn.functional
 
@@ -142,7 +146,7 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
     class CleanSpectralBranch(nn.Module):
         def __init__(self, out_dim=48):
             super().__init__()
-            self.extractor = make_clean_spectral_extractor(torch, n_time=n_time)
+            self.extractor = make_clean_spectral_extractor(torch, n_time=n_time, resting_only=mode == "rest_only")
             in_bins = len(CLEAN_BAND_EDGES_HZ) * 2 + 1
             self.per_ch = nn.Conv1d(in_bins, 16, kernel_size=1)
             self.mix = nn.Sequential(
@@ -182,7 +186,7 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
     class ConnectivityCDANModel(nn.Module):
         def __init__(self):
             super().__init__()
-            self.notch = HarmonicNotch()
+            self.notch = nn.Identity() if mode == "rest_only" else HarmonicNotch()
             self.temporal = MultiScaleTemporalBranch(48)
             self.spectral = CleanSpectralBranch(48)
             self.connectivity = ConnectivityBranch(32)
@@ -196,7 +200,7 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
                 nn.Linear(bottleneck_dim, len(CLASSES)),
             )
             dom_in = bottleneck_dim * len(CLASSES) if mode == "cdan" else bottleneck_dim
-            self.domain = nn.Sequential(
+            self.domain = nn.Identity() if mode == "rest_only" else nn.Sequential(
                 nn.Linear(dom_in, 64),
                 nn.LayerNorm(64),
                 nn.GELU(),
@@ -207,8 +211,6 @@ def make_connectivity_cdan_model(torch, mode="cdan", bottleneck_dim=64, *, conn_
         def encode(self, x):
             if x.shape[1:] != (N_CH, n_time):
                 raise ValueError(f"Expected {N_CH} channels and {n_time} samples per EEG window")
-            # Spectral branch internally computes clean harmonic-masked PSD on raw CAR;
-            # Temporal + Connectivity operate on uniformly harmonic-notched signal.
             xc = self.notch(x)
             zt = self.temporal(xc)
             zs = self.spectral(x)
@@ -283,7 +285,14 @@ def fit_fold(
     tgt_per_person=TGT_PER_PERSON,
     alpha_sim_prob=0.5,
     validation_cache=None,
+    rest_block_size=1,
 ):
+    if mode == "rest_only":
+        if (target is not None or alpha_sim_prob != 0 or not source.dataset.eq(REST).all()
+                or (validation is not None and not validation.dataset.eq(REST).all())):
+            raise ValueError("Resting mode requires only rest, no adaptation or simulated alpha attenuation")
+    elif rest_block_size != 1:
+        raise ValueError("Time-matched controls require resting mode")
     if validation is not None and set(source.subject).intersection(validation.subject):
         raise ValueError("Validation subject present in source training data")
     if (labels[source.index] < 0).any():
@@ -299,7 +308,7 @@ def fit_fold(
     model = make_connectivity_cdan_model(torch, mode=mode, n_time=n_time).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1
+        optimizer, T_max=horizon_epochs if mode == "rest_only" else max(epochs, 1), eta_min=lr * 0.1
     )
     weights = class_weights(torch, source, device, balanced)
     counts = source.drop_duplicates("subject").diagnosis.value_counts().reindex(CLASSES, fill_value=0)
@@ -311,6 +320,14 @@ def fit_fold(
     alpha_freqs_mask = ((freqs >= 7.5) & (freqs <= 13.0)).to(torch.float32)
 
     source_groups = [g.index.to_numpy() for _, g in source.groupby("subject")]
+    if rest_block_size != 1:
+        if n_time != 2 * FS or rest_block_size not in (2, 4, 5):
+            raise ValueError("Invalid 2 s control block size")
+        for ids in source_groups:
+            blocks = ids.reshape(-1, rest_block_size)
+            if not np.array_equal(blocks, blocks[:, :1] + np.arange(rest_block_size)):
+                raise ValueError("Incomplete 2 s training block")
+        source_groups = [ids[::rest_block_size] for ids in source_groups]
     target_groups = [g.index.to_numpy() for _, g in target.groupby("subject")] if target is not None else None
     history = []
 
@@ -330,6 +347,10 @@ def fit_fold(
             n = len(a)
             progress = (epoch * batches + step) / max(horizon_epochs * batches - 1, 1)
             strength = float(2.0 / (1.0 + np.exp(-10.0 * progress)) - 1.0)
+            if mode == "rest_only":
+                strength = 0.0
+            if rest_block_size != 1:
+                a = (a[:, None] + np.arange(rest_block_size)).reshape(-1)
             ce = torch.nn.functional.cross_entropy
 
             xs = augment_domain_eeg(
@@ -340,7 +361,7 @@ def fit_fold(
                 alpha_freqs_mask=alpha_freqs_mask,
             )
 
-            if mode == "source_only":
+            if mode in ("source_only", "rest_only"):
                 zs = model.encode(xs)
                 logits_s = model.diagnosis(zs)
                 s_loss = ce(
