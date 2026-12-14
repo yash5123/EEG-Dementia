@@ -141,21 +141,21 @@ def partition(rows, people, outer, inner):
     return src, val
 
 
-def audit_splits(arms, people):
+def audit_splits(arms, people, *, split=partition):
     records = []
     for arm, (rows, ids) in arms.items():
         for outer in rest.FOLDS:
             for inner in (0, *rest.FOLDS):
                 if inner == outer:
                     continue
-                train, val = partition(rows, people, outer, inner)
+                train, val = split(rows, people, outer, inner)
                 held = rows[rows.test_fold == outer]
                 blocked = np.union1d(ids[val.index], ids[held.index])
                 require(not np.intersect1d(ids[train.index], blocked).size, "Shared EEG samples")
                 if arm in BLOCK_SIZE:
                     size = BLOCK_SIZE[arm]
                     long_rows, long_ids = arms[f"{size * 2}s"]
-                    for g, reference in zip((train, val), partition(long_rows, people, outer, inner)):
+                    for g, reference in zip((train, val), split(long_rows, people, outer, inner)):
                         require(
                             np.array_equal(ids[g.index].reshape(-1, size), long_ids[reference.index]),
                             "Different EEG support in matched control",
@@ -179,7 +179,7 @@ def audit_splits(arms, people):
     return pd.DataFrame(records)
 
 
-def run_fold(cache, people, layout, outer, arm, device, smoke, out, signature):
+def run_fold(cache, people, layout, outer, arm, device, smoke, out, signature, *, split=partition):
     folder = out / arm / f"fold_{outer}"
     folder.mkdir(parents=True, exist_ok=True)
     done = folder / "complete.json"
@@ -222,7 +222,7 @@ def run_fold(cache, people, layout, outer, arm, device, smoke, out, signature):
     for inner in rest.FOLDS:
         if inner == outer:
             continue
-        src, val = partition(rows, people, outer, inner)
+        src, val = split(rows, people, outer, inner)
         seed = cnn.SEED + outer * 10 + inner
         model, hist = fit(src, val, 1 if smoke else cnn.MAX_EPOCHS, seed)
         del model
@@ -240,7 +240,7 @@ def run_fold(cache, people, layout, outer, arm, device, smoke, out, signature):
     curve = cnn.smooth_scores(scores)
     chosen = int(curve.argmax()) + 1
     table.to_csv(folder / "validation.csv", index=False)
-    src, test = partition(rows, people, outer, 0)
+    src, test = split(rows, people, outer, 0)
     seeds = [cnn.SEED + outer * 100 + i for i in range(1 if smoke else 3)]
     models = [fit(src, None, chosen, seed)[0] for seed in seeds]
     torch.save(
@@ -339,8 +339,8 @@ def report(out, people, arms, folds, smoke):
     print(contrasts.to_string(index=False))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(description):
+    parser = argparse.ArgumentParser(description=description)
     action = parser.add_mutually_exclusive_group(required=True)
     for name in ("train", "smoke", "verify-data"):
         action.add_argument("--" + name, action="store_true")
@@ -349,6 +349,11 @@ def main():
     args = parser.parse_args()
     require(not args.resume or args.train, "Resume requires --train")
     require(args.verify_data or args.device == "cpu" or torch.cuda.is_available(), "CUDA unavailable")
+    return args
+
+
+def main():
+    args = parse_args(__doc__)
     people, windows, overlaps, hashes = rest.manifests()
     require(len(hashes) == 73 and all(p.startswith(REST + "/") for p in hashes), "Resting inventory")
     arms = layouts(people, windows)
@@ -369,8 +374,12 @@ def main():
             cnn.close_memmap(cache)
 
 
-def train(args, people, windows, arms, hashes, audit, cache):
+def train(
+    args, people, windows, arms, hashes, audit, cache, *,
+    root=OUT, split=partition, summarize=report, study=None,
+):
     folds = [1] if args.smoke else list(rest.FOLDS)
+    names = ARMS if study is None else list(arms)
     scripts = {
         Path(v.__file__).resolve()
         for v in list(sys.modules.values())
@@ -379,12 +388,9 @@ def train(args, people, windows, arms, hashes, audit, cache):
     protocol = dict(
         mode="smoke" if args.smoke else "full",
         folds=folds,
-        arms=ARMS,
+        arms=names,
         classes=C,
-        primary="nested minus 2s, pooled participant balanced accuracy",
-        selection="Highest smoothed mean inner participant BA, round 12 decimals, ties prefer shorter duration",
-        controls="2s_for_Ns splits each sampled Ns block into 2s pieces in the same update",
-        windows_per_draw={a: BLOCK_SIZE.get(a, 1) for a in ARMS},
+        windows_per_draw={a: BLOCK_SIZE.get(a, 1) for a in names},
         scheduler="CosineAnnealingLR with fixed horizon for inner fits and refits",
         horizon_epochs=cnn.MAX_EPOCHS,
         preprocessing="ds004504 raw, 0.5-45 Hz, 7 s guards, exclude candidate overlaps, CAR / 20",
@@ -412,17 +418,25 @@ def train(args, people, windows, arms, hashes, audit, cache):
         numpy=np.__version__,
         pandas=pd.__version__,
     )
+    if study is None:
+        protocol.update(
+            primary="nested minus 2s, pooled participant balanced accuracy",
+            selection="Highest smoothed mean inner participant BA, round 12 decimals, ties prefer shorter duration",
+            controls="2s_for_Ns splits each sampled Ns block into 2s pieces in the same update",
+        )
+    else:
+        protocol.update(study)
     signature = sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
     if args.resume:
         out = args.resume.resolve()
-        require(out.parent == OUT.resolve() and out.name.endswith("_full"), "Wrong resume path")
+        require(out.parent == root.resolve() and out.name.endswith("_full"), "Wrong resume path")
         meta = json.loads((out / "run.json").read_text())
         require(
             meta["signature"] == signature and meta["status"] == "running",
             "Changed protocol or finished run",
         )
     else:
-        out = OUT / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + protocol["mode"])
+        out = root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + protocol["mode"])
         out.mkdir()
         commit = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True
@@ -433,11 +447,12 @@ def train(args, people, windows, arms, hashes, audit, cache):
     audit.to_csv(out / "split_audit.csv", index=False)
     windows.to_csv(out / "resting_windows.csv", index=False)
     for outer in folds:
-        for arm in ARMS:
+        for arm in names:
             run_fold(
-                cache, people, arms[arm], outer, arm, torch.device(args.device), args.smoke, out, signature
+                cache, people, arms[arm], outer, arm, torch.device(args.device), args.smoke, out, signature,
+                split=split,
             )
-    report(out, people, arms, folds, args.smoke)
+    summarize(out, people, arms, folds, args.smoke)
     meta.update(status="complete", finished_utc=datetime.now(timezone.utc).isoformat())
     write_json(out / "run.json", meta)
     print("Completed", out, flush=True)
