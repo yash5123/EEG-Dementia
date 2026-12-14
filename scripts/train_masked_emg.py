@@ -138,7 +138,7 @@ def partition(dataset, outer, inner):
     return src, tgt, val, pool
 
 
-def split_log(dataset):
+def split_log(dataset, *, strategy=None):
     log = []
     for outer in sorted(FOLDS):
         for inner in sorted((FOLDS - {outer}) | {0}):
@@ -149,8 +149,10 @@ def split_log(dataset):
                 ("rest_fit", src),
                 ("adapt", tgt),
                 ("validation", val),
-                ("test", dataset[0].query("test_fold==@outer")),
+                ("test", pd.concat(dataset[1:3]).query("test_fold==@outer")),
             ]:
+                if strategy and role.startswith("pretrain_") and role != "pretrain_" + strategy:
+                    continue
                 if g is None:
                     continue
                 log.append(
@@ -269,7 +271,8 @@ def fit(dataset, cache, ssl, arm, outer, inner, seed, epochs, device, smoke):
     return model, hist, [dict(outer=outer, inner=inner, **r) for r in losses]
 
 
-def train_fold(dataset, cache, ssl, arm, outer, device, smoke, out, signature):
+def train_fold(dataset, cache, ssl, arm, outer, device, smoke, out, signature, *, strategy=None):
+    strategy = strategy or arm
     start = time.perf_counter()
     rows, _, photo, matched, _ = dataset
     folder = out / arm / f"fold_{outer}"
@@ -289,7 +292,7 @@ def train_fold(dataset, cache, ssl, arm, outer, device, smoke, out, signature):
     for inner in inners[:1] if smoke else inners:
         seed = emg.SEED + outer * 10 + inner
         _, history, loss = fit(
-            dataset, cache, ssl, arm, outer, inner, seed, 1 if smoke else emg.MAX_EPOCHS, device, smoke
+            dataset, cache, ssl, strategy, outer, inner, seed, 1 if smoke else emg.MAX_EPOCHS, device, smoke
         )
         scores.append([r["balanced_accuracy"] for r in history])
         validation.extend(dict(outer=outer, inner=inner, seed=seed, **r) for r in history)
@@ -299,7 +302,7 @@ def train_fold(dataset, cache, ssl, arm, outer, device, smoke, out, signature):
     seeds = [emg.SEED + outer * 100 + i for i in range(1 if smoke else 3)]
     models = []
     for seed in seeds:
-        model, _, loss = fit(dataset, cache, ssl, arm, outer, 0, seed, chosen, device, smoke)
+        model, _, loss = fit(dataset, cache, ssl, strategy, outer, 0, seed, chosen, device, smoke)
         models.append(model)
         losses.extend(loss)
     torch.save(
@@ -342,12 +345,12 @@ def train_fold(dataset, cache, ssl, arm, outer, device, smoke, out, signature):
     print(f"{arm} fold {outer} complete, {chosen} refit epoch(s), {elapsed:.1f}s", flush=True)
 
 
-def summarize(out, dataset, folds, smoke):
+def summarize(out, dataset, folds, smoke, *, arms=ARMS, scratch="scratch", references=None, pairs=None):
     _, rest, photo, matched, _ = dataset
     selected = photo[photo.test_fold.isin(folds)]
     conds = {"eyes_closed": rest, "eyes_closed_matched": matched, "photic": photo, PRIMARY: photo}
     predictions, windows, histories, losses, metrics = [], [], [], [], []
-    for arm in ARMS:
+    for arm in arms:
 
         def combine(name):
             return pd.concat(
@@ -392,7 +395,7 @@ def summarize(out, dataset, folds, smoke):
         predictions.append(p)
         windows.append(w)
         histories.append(combine("validation.csv"))
-        if arm != "scratch":
+        if arm != scratch:
             losses.append(combine("pretraining.csv"))
     for name, frames in [
         ("participant_predictions", predictions),
@@ -407,21 +410,18 @@ def summarize(out, dataset, folds, smoke):
         print("Smoke checks passed. No research estimates from this run.")
         return
     results, changes = {}, []
-    historical = pd.read_csv(REFERENCE / "participant_predictions.csv")
+    if references is None:
+        references = {"archived": pd.read_csv(REFERENCE / "participant_predictions.csv")}
+    if pairs is None:
+        pairs = [("mixed", "scratch"), ("rest", "scratch"), ("mixed", "rest"), ("scratch", "archived")]
     for cond in conds:
-        frames = {arm: p[p.condition == cond].sort_values("subject") for arm, p in zip(ARMS, predictions)}
-        frames["archived"] = historical[historical.condition == cond].sort_values("subject")
+        tables = {**dict(zip(arms, predictions)), **references}
+        frames = {arm: p[p.condition == cond].sort_values("subject") for arm, p in tables.items()}
         data = pd.DataFrame({k: v.set_index(ORDER).prediction for k, v in frames.items()})
         check(len(data) == 73 and not data.isna().any().any(), "Unpaired participants")
         changes.append(data.reset_index().assign(condition=cond))
         results[cond] = {
-            a + "_minus_" + b: emg.paired_bootstrap_delta(frames[a], frames[b])
-            for a, b in [
-                ("mixed", "scratch"),
-                ("rest", "scratch"),
-                ("mixed", "rest"),
-                ("scratch", "archived"),
-            ]
+            a + "_minus_" + b: emg.paired_bootstrap_delta(frames[a], frames[b]) for a, b in pairs
         }
     pd.concat(changes).to_csv(out / "participant_changes.csv", index=False)
     write_json(out / "comparisons.json", results)
@@ -429,8 +429,8 @@ def summarize(out, dataset, folds, smoke):
     print(json.dumps(results[PRIMARY], indent=2))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(description):
+    parser = argparse.ArgumentParser(description=description)
     action = parser.add_mutually_exclusive_group(required=True)
     for name in ("verify-data", "smoke", "train"):
         action.add_argument("--" + name, action="store_true")
@@ -440,12 +440,10 @@ def main():
     check(not args.resume or args.train, "Resume needs --train")
     device = torch.device(args.device)
     check(args.verify_data or device.type == "cpu" or torch.cuda.is_available(), "CUDA unavailable")
-    dataset = data()
-    rows, _, _, matched, pre = dataset
-    splits = split_log(dataset)
-    print(
-        "Checked 20 inner and 5 outer partitions, 73 participants, 20,037 pretraining windows.", flush=True
-    )
+    return args, device
+
+
+def verify_files(rows):
     hashes = emg.verify_raw(rows)
     expected = pd.read_csv(TABLES / "input_integrity.csv").set_index("path").sha256_after
     for name in list(hashes):
@@ -454,6 +452,18 @@ def main():
             hashes[event] = checksum(ROOT / "data" / event)
             check(hashes[event] == expected.loc[event], "Events changed")
     check(len(hashes) == 292, "Raw data count")
+    return hashes
+
+
+def main():
+    args, device = parse_args(__doc__)
+    dataset = data()
+    rows, _, _, matched, pre = dataset
+    splits = split_log(dataset)
+    print(
+        "Checked 20 inner and 5 outer partitions, 73 participants, 20,037 pretraining windows.", flush=True
+    )
+    hashes = verify_files(rows)
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         ssl = build_unlabelled(pre, Path(tmp) / "ssl.bin")
@@ -473,7 +483,7 @@ def main():
             emg.close_memmap(ssl)
 
 
-def run(args, device, dataset, cache, ssl, hashes, splits):
+def run_protocol(args, device, hashes, arms, primary, pins):
     mode = "smoke" if args.smoke else "full"
     folds = [1] if args.smoke else sorted(FOLDS)
     scripts = {
@@ -481,10 +491,10 @@ def run(args, device, dataset, cache, ssl, hashes, splits):
         for m in list(sys.modules.values())
         if getattr(m, "__file__", None) and Path(m.__file__).resolve().parent == ROOT / "scripts"
     }
-    protocol = dict(
+    return dict(
         mode=mode,
-        arms=ARMS,
-        primary="mixed_minus_scratch on photic_equal_rate",
+        arms=arms,
+        primary=primary,
         folds=folds,
         classes=C,
         seed=emg.SEED,
@@ -507,7 +517,7 @@ def run(args, device, dataset, cache, ssl, hashes, splits):
         bootstrap_replicates=20000,
         bootstrap_seed=42,
         raw_sha256=hashes,
-        inputs_lf_sha256={p.relative_to(ROOT).as_posix(): h for p, h in PINS.items()},
+        inputs_lf_sha256={p.relative_to(ROOT).as_posix(): h for p, h in pins.items()},
         scripts_lf_sha256={p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(scripts)},
         device=torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
         cuda=torch.version.cuda,
@@ -517,16 +527,19 @@ def run(args, device, dataset, cache, ssl, hashes, splits):
         pandas=pd.__version__,
         scipy=scipy.__version__,
     )
+
+
+def start_run(args, protocol, root):
     signature = sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
     if args.resume:
         out = args.resume.resolve()
-        check(out.parent == OUT.resolve() and out.name.endswith("_full"), "Invalid path")
+        check(out.parent == root.resolve() and out.name.endswith("_full"), "Invalid path")
         meta = json.loads((out / "run.json").read_text())
         check(
             meta["signature"] == signature and meta["status"] == "running", "Incompatible or finished run"
         )
     else:
-        out = OUT / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + mode)
+        out = root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + protocol["mode"])
         out.mkdir()
         meta = dict(
             **protocol,
@@ -538,12 +551,23 @@ def run(args, device, dataset, cache, ssl, hashes, splits):
         )
         write_json(out / "run.json", meta)
     print(out, flush=True)
+    return out, meta, signature
+
+
+def run(args, device, dataset, cache, ssl, hashes, splits):
+    protocol = run_protocol(args, device, hashes, ARMS, "mixed_minus_scratch on photic_equal_rate", PINS)
+    folds = protocol["folds"]
+    out, meta, signature = start_run(args, protocol, OUT)
     splits.to_csv(out / "split_audit.csv", index=False)
     dataset[3].to_csv(out / "matched_windows.csv", index=False)
     for outer in folds:
         for arm in ARMS:
             train_fold(dataset, cache, ssl, arm, outer, device, args.smoke, out, signature)
     summarize(out, dataset, folds, args.smoke)
+    finish_run(out, meta)
+
+
+def finish_run(out, meta):
     meta.update(status="complete", finished_utc=datetime.now(timezone.utc).isoformat())
     write_json(out / "run.json", meta)
     print("Completed", out, flush=True)
