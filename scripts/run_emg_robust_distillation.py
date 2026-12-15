@@ -73,7 +73,7 @@ def augment_lateral_emg(torch, x, ch_prior, *, mode: str = "add_or_jitter", p: f
         ch_draw = torch.rand(b, c, 1, device=device).pow(2) * ch_prior.view(1, c, 1)
         ch_draw = ch_draw / ch_draw.amax(dim=1, keepdim=True).clamp_min(1e-4)
 
-        # Smooth slow burst envelope (4 knots upsampled via cosine/linear interpolation)
+        # Smooth slow burst envelope (5 linearly interpolated knots)
         knots = torch.empty(b, 1, 5, device=device).uniform_(0.2, 1.4)
         env = torch.nn.functional.interpolate(knots, size=t, mode="linear", align_corners=True)
         burst = hf_noise * ch_draw * env
