@@ -8,3 +8,9 @@ pymatreader==1.3.2
 jupyterlab==4.6.7
 ipykernel==7.4.0
 nbformat==5.11.1
+
+# Domain alignment, statistical verification and efficiency benchmarks
+scikit-learn==1.10.0
+umap-learn==0.6.0
+threadpoolctl==3.8.0
+psutil==7.2.2
