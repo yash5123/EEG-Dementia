@@ -1,0 +1,12 @@
+arm,batch,draws_per_person,epochs,lr,weight_decay,label_smoothing,domain_loss_weight,gradient_reversal,entropy_weighting,coral_weight,im_weight,teacher_epochs,distillation_weight,consistency_weight
+source_only,64,32,25,0.0005,0.02,0.05,0,0,0,0,0,0,0,0
+dann,64,32,25,0.0005,0.02,0.05,0.5,1,0,0,0,0,0,0
+cdan,64,32,25,0.0005,0.02,0.05,0.5,1,0,0,0,0,0,0
+dann_lambda0,64,32,25,0.0005,0.02,0.05,0.5,0,0,0,0,0,0,0
+cdan_entropy,64,32,25,0.0005,0.02,0.05,0.5,1,1,0,0,0,0,0
+cdan_coral,64,32,25,0.0005,0.02,0.05,0.5,1,0,1,0,0,0,0
+cdan_im,64,32,25,0.0005,0.02,0.05,0.5,1,0,0,0.2,0,0,0
+cdan_coral_im,64,32,25,0.0005,0.02,0.05,0.5,1,0,1,0.2,0,0,0
+cdan_entropy_coral_im,64,32,25,0.0005,0.02,0.05,0.5,1,1,1,0.2,0,0,0
+paired,64,32,25,0.0005,0.02,0.05,0,0,0,0,0,8,1,0
+emg_robust,64,32,25,0.0005,0.02,0.05,0,0,0,0,0,8,1,0.5

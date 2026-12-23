@@ -22,7 +22,8 @@ KEY = ["subject", "diagnosis", "test_fold"]
 def manifests():
     original = inputs().query("dataset == @PHOTO").copy()
     people = original[KEY].drop_duplicates()
-    candidates = pd.read_csv(ROOT / "results/photic_coverage/packed_candidates.csv")
+    local = ROOT / "baseline_inputs/packed_candidates.csv"
+    candidates = pd.read_csv(local if local.is_file() else ROOT / "results/photic_coverage/packed_candidates.csv")
     packed = candidates.merge(people, on="subject", validate="many_to_one").sort_values(["subject", "start_sample"])
     for _, group in packed.groupby("subject"):
         if (group.start_sample.to_numpy()[1:] < group.end_sample.to_numpy()[:-1]).any():

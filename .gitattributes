@@ -13,4 +13,5 @@
 /scripts/verify_phase7.py -text
 /requirements.txt text eol=lf
 /results/phase7/classification.csv -text
+/results/aggregate/** -text
 /outputs/phase6b_efficiency/20261218T144217043061Z/combined_results.csv -text

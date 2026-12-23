@@ -1,0 +1,76 @@
+comparison,feature,type,miss_n,hit_n,miss_rate_or_med,hit_rate_or_med,delta_miss_minus_hit,test,p_value
+eq_ref_miss_vs_hit,residual_blink_140uv,binary,26,47,8/26 (30.8%),22/47 (46.8%),-16.04,fisher_exact,0.219967003388108
+eq_ref_miss_vs_hit,residual_blink_100uv,binary,26,47,18/26 (69.2%),35/47 (74.5%),-5.24,fisher_exact,0.784698707387484
+eq_ref_miss_vs_hit,muscle_rms_flagged,binary,26,47,12/26 (46.2%),12/47 (25.5%),20.62,fisher_exact,0.117418405522937
+eq_ref_miss_vs_hit,muscle_ratio_flagged,binary,26,47,12/26 (46.2%),10/47 (21.3%),24.88,fisher_exact,0.0348721141883308
+eq_ref_miss_vs_hit,muscle_any_flagged,binary,26,47,17/26 (65.4%),17/47 (36.2%),29.21,fisher_exact,0.0267680709488142
+eq_ref_miss_vs_hit,raw_step_or_drift_flagged,binary,26,47,7/26 (26.9%),13/47 (27.7%),-0.74,fisher_exact,1
+eq_ref_miss_vs_hit,closed_eyes_post_window_lt1s,binary,26,47,13/26 (50.0%),28/47 (59.6%),-9.57,fisher_exact,0.468219850855337
+eq_ref_miss_vs_hit,low_coverage_le4s,binary,26,47,3/26 (11.5%),9/47 (19.1%),-7.61,fisher_exact,0.519289177299995
+eq_ref_miss_vs_hit,weak_ssvep_lt5db,binary,26,47,4/26 (15.4%),6/47 (12.8%),2.62,fisher_exact,0.736823862099316
+eq_ref_miss_vs_hit,removable_artifact_any,binary,26,47,20/26 (76.9%),31/47 (66.0%),10.97,fisher_exact,0.427557141940455
+eq_ref_miss_vs_hit,accepted_windows,continuous,26,47,med 4.00 [IQR 3.00-4.00],med 4.00 [IQR 3.00-4.00],0,mannwhitney_u,0.443383156765036
+eq_ref_miss_vs_hit,accepted_seconds,continuous,26,47,med 8.00 [IQR 6.00-8.00],med 8.00 [IQR 6.00-8.00],0,mannwhitney_u,0.443383156765036
+eq_ref_miss_vs_hit,eligible_open_eye_seconds,continuous,26,47,med 15.83 [IQR 13.97-17.86],med 15.71 [IQR 14.37-16.95],0.125,mannwhitney_u,0.530121374156911
+eq_ref_miss_vs_hit,total_photic_block_seconds,continuous,26,47,med 49.48 [IQR 39.68-49.58],med 49.49 [IQR 39.73-49.56],-0.002,mannwhitney_u,0.729567123838087
+eq_ref_miss_vs_hit,guard_lost_seconds,continuous,26,47,med 3.37 [IQR 2.69-4.02],med 3.25 [IQR 2.89-3.92],0.118,mannwhitney_u,0.712359982119627
+eq_ref_miss_vs_hit,amp_lost_seconds,continuous,26,47,med 0.43 [IQR 0.00-2.58],med 0.91 [IQR 0.00-2.94],-0.488,mannwhitney_u,0.677786715133836
+eq_ref_miss_vs_hit,fp_max_ptp_uv,continuous,26,47,med 127.80 [IQR 96.57-158.10],med 138.40 [IQR 99.31-152.48],-10.592,mannwhitney_u,0.616297487145238
+eq_ref_miss_vs_hit,fp_med_ptp_uv,continuous,26,47,med 100.02 [IQR 76.54-114.50],med 96.88 [IQR 77.94-120.54],3.144,mannwhitney_u,0.858287505095626
+eq_ref_miss_vs_hit,fp_max_delta_rms_uv,continuous,26,47,med 17.18 [IQR 10.74-21.41],med 15.78 [IQR 12.27-23.82],1.4,mannwhitney_u,0.760160036863572
+eq_ref_miss_vs_hit,lat_emg_rms_max_uv,continuous,26,47,med 3.89 [IQR 2.97-5.22],med 3.46 [IQR 2.55-4.04],0.431,mannwhitney_u,0.0386610364872883
+eq_ref_miss_vs_hit,max_emg_rms_max_uv,continuous,26,47,med 5.00 [IQR 3.96-7.25],med 4.88 [IQR 3.48-6.03],0.115,mannwhitney_u,0.384446155083458
+eq_ref_miss_vs_hit,lat_emg_ratio_max,continuous,26,47,med 4.56 [IQR 1.93-6.72],med 2.76 [IQR 1.32-4.43],1.802,mannwhitney_u,0.0250538584412102
+eq_ref_miss_vs_hit,raw_max_abs_uv,continuous,26,47,med 492.41 [IQR 401.42-678.88],med 417.53 [IQR 360.33-670.56],74.878,mannwhitney_u,0.330349497730522
+eq_ref_miss_vs_hit,raw_max_step_uv,continuous,26,47,med 74.73 [IQR 64.28-85.17],med 63.53 [IQR 47.71-85.89],11.206,mannwhitney_u,0.0596377527980048
+eq_ref_miss_vs_hit,occ_snr_f_mean_db,continuous,26,47,med 8.70 [IQR 7.32-9.85],med 8.66 [IQR 7.24-9.97],0.035,mannwhitney_u,0.903725656072208
+lost_at_transfer_vs_rest,residual_blink_140uv,binary,11,62,4/11 (36.4%),26/62 (41.9%),-5.57,fisher_exact,1
+lost_at_transfer_vs_rest,residual_blink_100uv,binary,11,62,8/11 (72.7%),45/62 (72.6%),0.15,fisher_exact,1
+lost_at_transfer_vs_rest,muscle_rms_flagged,binary,11,62,6/11 (54.5%),18/62 (29.0%),25.51,fisher_exact,0.160612817149721
+lost_at_transfer_vs_rest,muscle_ratio_flagged,binary,11,62,5/11 (45.5%),17/62 (27.4%),18.04,fisher_exact,0.288945910520713
+lost_at_transfer_vs_rest,muscle_any_flagged,binary,11,62,9/11 (81.8%),25/62 (40.3%),41.5,fisher_exact,0.0189849446061069
+lost_at_transfer_vs_rest,raw_step_or_drift_flagged,binary,11,62,4/11 (36.4%),16/62 (25.8%),10.56,fisher_exact,0.479439136237265
+lost_at_transfer_vs_rest,closed_eyes_post_window_lt1s,binary,11,62,5/11 (45.5%),36/62 (58.1%),-12.61,fisher_exact,0.518359853963179
+lost_at_transfer_vs_rest,low_coverage_le4s,binary,11,62,1/11 (9.1%),11/62 (17.7%),-8.65,fisher_exact,0.678359635326154
+lost_at_transfer_vs_rest,weak_ssvep_lt5db,binary,11,62,1/11 (9.1%),9/62 (14.5%),-5.43,fisher_exact,1
+lost_at_transfer_vs_rest,removable_artifact_any,binary,11,62,10/11 (90.9%),41/62 (66.1%),24.78,fisher_exact,0.155670240901342
+lost_at_transfer_vs_rest,accepted_windows,continuous,11,62,med 4.00 [IQR 3.50-4.00],med 4.00 [IQR 3.00-4.00],0,mannwhitney_u,0.293426741980016
+lost_at_transfer_vs_rest,accepted_seconds,continuous,11,62,med 8.00 [IQR 7.00-8.00],med 8.00 [IQR 6.00-8.00],0,mannwhitney_u,0.293426741980016
+lost_at_transfer_vs_rest,eligible_open_eye_seconds,continuous,11,62,med 15.88 [IQR 14.23-17.77],med 15.72 [IQR 14.22-17.52],0.16,mannwhitney_u,0.682812452905788
+lost_at_transfer_vs_rest,total_photic_block_seconds,continuous,11,62,med 49.53 [IQR 39.31-49.58],med 49.48 [IQR 39.73-49.59],0.047,mannwhitney_u,0.502230323155777
+lost_at_transfer_vs_rest,guard_lost_seconds,continuous,11,62,med 3.01 [IQR 0.00-3.23],med 3.40 [IQR 2.90-4.10],-0.391,mannwhitney_u,0.0138984138187242
+lost_at_transfer_vs_rest,amp_lost_seconds,continuous,11,62,med 2.66 [IQR 0.62-4.39],med 0.65 [IQR 0.00-2.10],2.01,mannwhitney_u,0.0475009303500919
+lost_at_transfer_vs_rest,fp_max_ptp_uv,continuous,11,62,med 135.13 [IQR 110.46-155.47],med 130.68 [IQR 97.81-153.77],4.453,mannwhitney_u,0.763651844246316
+lost_at_transfer_vs_rest,fp_med_ptp_uv,continuous,11,62,med 114.50 [IQR 82.37-128.25],med 96.32 [IQR 76.69-114.21],18.18,mannwhitney_u,0.319937716444721
+lost_at_transfer_vs_rest,fp_max_delta_rms_uv,continuous,11,62,med 19.28 [IQR 12.21-20.98],med 15.46 [IQR 12.13-23.73],3.817,mannwhitney_u,0.895720362156352
+lost_at_transfer_vs_rest,lat_emg_rms_max_uv,continuous,11,62,med 4.76 [IQR 3.48-5.67],med 3.44 [IQR 2.58-4.33],1.314,mannwhitney_u,0.0366716097847637
+lost_at_transfer_vs_rest,max_emg_rms_max_uv,continuous,11,62,med 5.38 [IQR 4.78-7.88],med 4.75 [IQR 3.51-6.03],0.628,mannwhitney_u,0.177258473167857
+lost_at_transfer_vs_rest,lat_emg_ratio_max,continuous,11,62,med 4.44 [IQR 2.69-6.50],med 2.87 [IQR 1.48-5.12],1.572,mannwhitney_u,0.110496966601936
+lost_at_transfer_vs_rest,raw_max_abs_uv,continuous,11,62,med 508.15 [IQR 404.25-769.51],med 434.52 [IQR 368.49-651.05],73.633,mannwhitney_u,0.512244181968139
+lost_at_transfer_vs_rest,raw_max_step_uv,continuous,11,62,med 75.78 [IQR 66.04-105.15],med 65.38 [IQR 50.10-85.10],10.4,mannwhitney_u,0.117553949518701
+lost_at_transfer_vs_rest,occ_snr_f_mean_db,continuous,11,62,med 8.64 [IQR 7.37-9.27],med 8.71 [IQR 7.21-10.26],-0.077,mannwhitney_u,0.638134944818106
+miss_both_transfer_vs_others,residual_blink_140uv,binary,22,51,7/22 (31.8%),23/51 (45.1%),-13.28,fisher_exact,0.314677027593346
+miss_both_transfer_vs_others,residual_blink_100uv,binary,22,51,15/22 (68.2%),38/51 (74.5%),-6.33,fisher_exact,0.580219112033406
+miss_both_transfer_vs_others,muscle_rms_flagged,binary,22,51,11/22 (50.0%),13/51 (25.5%),24.51,fisher_exact,0.0577366360467397
+miss_both_transfer_vs_others,muscle_ratio_flagged,binary,22,51,9/22 (40.9%),13/51 (25.5%),15.42,fisher_exact,0.266178184656363
+miss_both_transfer_vs_others,muscle_any_flagged,binary,22,51,14/22 (63.6%),20/51 (39.2%),24.42,fisher_exact,0.0745650071654659
+miss_both_transfer_vs_others,raw_step_or_drift_flagged,binary,22,51,6/22 (27.3%),14/51 (27.5%),-0.18,fisher_exact,1
+miss_both_transfer_vs_others,closed_eyes_post_window_lt1s,binary,22,51,12/22 (54.5%),29/51 (56.9%),-2.32,fisher_exact,1
+miss_both_transfer_vs_others,low_coverage_le4s,binary,22,51,3/22 (13.6%),9/51 (17.6%),-4.01,fisher_exact,1
+miss_both_transfer_vs_others,weak_ssvep_lt5db,binary,22,51,3/22 (13.6%),7/51 (13.7%),-0.09,fisher_exact,1
+miss_both_transfer_vs_others,removable_artifact_any,binary,22,51,17/22 (77.3%),34/51 (66.7%),10.61,fisher_exact,0.417890787969365
+miss_both_transfer_vs_others,accepted_windows,continuous,22,51,med 4.00 [IQR 3.00-4.00],med 4.00 [IQR 3.00-4.00],0,mannwhitney_u,0.631260992178356
+miss_both_transfer_vs_others,accepted_seconds,continuous,22,51,med 8.00 [IQR 6.00-8.00],med 8.00 [IQR 6.00-8.00],0,mannwhitney_u,0.631260992178356
+miss_both_transfer_vs_others,eligible_open_eye_seconds,continuous,22,51,med 16.53 [IQR 13.97-17.92],med 15.66 [IQR 14.37-16.95],0.868,mannwhitney_u,0.333156956718361
+miss_both_transfer_vs_others,total_photic_block_seconds,continuous,22,51,med 49.48 [IQR 39.68-49.58],med 49.49 [IQR 39.73-49.56],-0.002,mannwhitney_u,0.805270597131681
+miss_both_transfer_vs_others,guard_lost_seconds,continuous,22,51,med 3.37 [IQR 2.85-4.18],med 3.25 [IQR 2.84-3.92],0.118,mannwhitney_u,0.980814333478671
+miss_both_transfer_vs_others,amp_lost_seconds,continuous,22,51,med 0.65 [IQR 0.04-2.58],med 0.89 [IQR 0.00-2.94],-0.24,mannwhitney_u,0.965900951127559
+miss_both_transfer_vs_others,fp_max_ptp_uv,continuous,22,51,med 132.11 [IQR 96.57-158.10],med 137.24 [IQR 99.31-152.48],-5.124,mannwhitney_u,0.814651272007889
+miss_both_transfer_vs_others,fp_med_ptp_uv,continuous,22,51,med 100.02 [IQR 76.54-114.50],med 96.88 [IQR 77.94-120.54],3.144,mannwhitney_u,0.899548702516398
+miss_both_transfer_vs_others,fp_max_delta_rms_uv,continuous,22,51,med 17.18 [IQR 10.74-21.41],med 15.78 [IQR 12.27-23.82],1.4,mannwhitney_u,0.731878130879206
+miss_both_transfer_vs_others,lat_emg_rms_max_uv,continuous,22,51,med 4.33 [IQR 3.17-5.43],med 3.43 [IQR 2.55-4.04],0.9,mannwhitney_u,0.0126108338045227
+miss_both_transfer_vs_others,max_emg_rms_max_uv,continuous,22,51,med 5.00 [IQR 3.96-7.69],med 4.88 [IQR 3.48-5.99],0.115,mannwhitney_u,0.21785213679565
+miss_both_transfer_vs_others,lat_emg_ratio_max,continuous,22,51,med 4.29 [IQR 1.93-6.68],med 2.80 [IQR 1.32-4.96],1.487,mannwhitney_u,0.0599107335502529
+miss_both_transfer_vs_others,raw_max_abs_uv,continuous,22,51,med 500.32 [IQR 391.75-678.88],med 423.78 [IQR 363.77-670.56],76.538,mannwhitney_u,0.481875285020643
+miss_both_transfer_vs_others,raw_max_step_uv,continuous,22,51,med 74.73 [IQR 65.37-85.17],med 63.96 [IQR 48.85-85.89],10.767,mannwhitney_u,0.0742169451774524
+miss_both_transfer_vs_others,occ_snr_f_mean_db,continuous,22,51,med 8.52 [IQR 7.32-9.77],med 8.84 [IQR 7.24-9.97],-0.32,mannwhitney_u,0.634879092696855

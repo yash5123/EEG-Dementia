@@ -1,0 +1,4 @@
+arm,med_fp_max_ptp_uv,med_lat_emg_rms_uv,med_lat_emg_ratio,med_occ_snr_db,med_snr_delta_vs_base_db,pct_losing_gt_1db_snr,med_f_power_retained_pct
+baseline,134.88,3.511,3.147,8.665,0,0,100
+ica_eog,37.09,3.56,3.178,8.724,0.205,5.5,99.3
+ica_eog_muscle,33.1,2.545,2.236,8.829,0.203,11,96.9

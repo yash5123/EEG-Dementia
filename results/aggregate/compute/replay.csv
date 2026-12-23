@@ -1,0 +1,12 @@
+arm,device,checkpoints,max_probability_error,changed_labels
+cdan,cuda,25,0,0
+cdan_coral,cuda,25,0,0
+cdan_coral_im,cuda,25,0,0
+cdan_entropy,cuda,25,0,0
+cdan_entropy_coral_im,cuda,25,0,0
+cdan_im,cuda,25,0,0
+dann,cuda,25,0,0
+dann_lambda0,cuda,25,0,0
+emg_robust,cuda,25,0,0
+paired,cuda,25,0,0
+source_only,cuda,25,0,0

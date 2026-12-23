@@ -1,0 +1,4 @@
+diagnosis,n,eq_ref_acc,blink_140uv,muscle_rms,muscle_any,raw_step_drift,low_cov_le4s,med_accepted_w,med_elig_s,med_fp_ptp,med_lat_emg_rms,med_occ_snr_db
+AD,28,0.5714,13/28,8/28,11/28,6/28,1/28,4,15.5,138.7,3.39,8.27
+FTD,18,0.5,12/18,9/18,12/18,4/18,3/18,3.5,17.5,152.5,3.97,9.18
+HC,27,0.8148,5/27,7/27,11/27,10/27,8/27,3,15.62,121.7,3.67,9.01
